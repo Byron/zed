@@ -539,7 +539,11 @@ If the model requires the Responses API for reasoning state, set `capabilities.c
 }
 ```
 
-Valid settings values are `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, and `"max"`. Use `"none"` in `settings.json` when you need to force reasoning off for an endpoint; the provider setup UI exposes the non-`none` values for thinking-capable models. For chat-completions endpoints that should receive prior thinking back in a dedicated `reasoning_content` field, also set `capabilities.interleaved_reasoning` to `true`. If the endpoint expects the output-token limit as `max_tokens` instead of `max_completion_tokens`, set `capabilities.max_tokens_parameter` to `true`.
+Valid settings values are `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, and `"max"`. You can set `"none"` in `settings.json` to disable reasoning on endpoints that support it. The provider setup UI exposes the other values for thinking-capable models.
+
+For numbered GPT models, Zed sends `"none"` only when the model is known to accept it. During context compaction, Zed otherwise omits the reasoning effort and lets the model use its default. Use the model ID (such as `gpt-6.3-astra`) as the deployment name when possible so Zed can recognize the model.
+
+For chat-completions endpoints that should receive prior thinking back in a dedicated `reasoning_content` field, also set `capabilities.interleaved_reasoning` to `true`. If the endpoint expects the output-token limit as `max_tokens` instead of `max_completion_tokens`, set `capabilities.max_tokens_parameter` to `true`.
 
 For example, a chat-completions endpoint with the maximum OpenAI-style reasoning effort, streamed thinking, and `max_tokens` output limits can be configured as:
 
