@@ -1679,11 +1679,16 @@ impl GitPanel {
                 window,
                 move |this, _git_store, event, window, cx| match event {
                     GitStoreEvent::RepositoryUpdated(
-                        _,
+                        repository_id,
                         RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged,
-                        true,
-                    )
-                    | GitStoreEvent::RepositoryAdded
+                    ) if this
+                        .active_repository
+                        .as_ref()
+                        .is_some_and(|repository| repository.read(cx).id == *repository_id) =>
+                    {
+                        this.schedule_update(window, cx);
+                    }
+                    GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
                         this.schedule_update(window, cx);
@@ -1700,13 +1705,16 @@ impl GitPanel {
                             .ok();
                     }
                     GitStoreEvent::RepositoryUpdated(
-                        _,
+                        repository_id,
                         RepositoryEvent::BranchListChanged,
-                        true,
-                    ) => {
+                    ) if this
+                        .active_repository
+                        .as_ref()
+                        .is_some_and(|repository| repository.read(cx).id == *repository_id) =>
+                    {
                         this.default_branch_may_have_changed(window, cx);
                     }
-                    GitStoreEvent::RepositoryUpdated(_, _, _) => {}
+                    GitStoreEvent::RepositoryUpdated(_, _) => {}
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
                     | GitStoreEvent::DiffBaseChanged(_) => {}

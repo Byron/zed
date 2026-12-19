@@ -216,7 +216,12 @@ pub fn build_root_plan(
 /// delete the worktree directory. If the git removal fails, the worktree
 /// is re-added to each project via [`rollback_root`].
 pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
-    verify_created_by_zed(&root, cx).await?;
+    // The linked checkout may already be gone, so even the creation time
+    // check must run through the main repository.
+    let main_repo =
+        find_or_create_repository(&root.main_repo_path, root.remote_connection.as_ref(), cx)
+            .await?;
+    verify_created_by_zed(&root, &main_repo.0, cx).await?;
 
     let release_tasks: Vec<_> = root
         .affected_projects
@@ -232,7 +237,9 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
         })
         .collect();
 
-    if let Err(error) = remove_root_after_worktree_removal(&root, release_tasks, cx).await {
+    if let Err(error) =
+        remove_root_after_worktree_removal(&root, main_repo, release_tasks, cx).await
+    {
         rollback_root(&root, cx).await;
         return Err(error);
     }
@@ -268,8 +275,12 @@ pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
 ///   leaves the directory untouched.
 /// - Creation time cannot be read: return an error but keep the record,
 ///   since the failure may be transient (e.g. a disconnected remote).
-async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()> {
-    let receiver = root.worktree_repo.update(cx, |repo: &mut Repository, _cx| {
+async fn verify_created_by_zed(
+    root: &RootPlan,
+    main_repo: &Entity<Repository>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let receiver = main_repo.update(cx, |repo: &mut Repository, _cx| {
         repo.worktree_created_at(root.root_path.clone())
     });
     let created_at = receiver
@@ -306,6 +317,7 @@ async fn verify_created_by_zed(root: &RootPlan, cx: &mut AsyncApp) -> Result<()>
 
 async fn remove_root_after_worktree_removal(
     root: &RootPlan,
+    (repo, project): (Entity<Repository>, Entity<Project>),
     release_tasks: Vec<Task<Result<()>>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
@@ -314,10 +326,6 @@ async fn remove_root_after_worktree_removal(
             log::error!("Failed waiting for worktree release: {error:#}");
         }
     }
-
-    let (repo, project) =
-        find_or_create_repository(&root.main_repo_path, root.remote_connection.as_ref(), cx)
-            .await?;
 
     // `Repository::remove_worktree` with `force = true` deletes the working
     // directory before running `git worktree remove --force`, so there's no

@@ -51,6 +51,10 @@ use git::{
         TreeDiffStatus, UnmergedStatus, UnmergedStatusCode,
     },
 };
+use gix::{
+    bstr::ByteSlice as _,
+    notify::{Changes, Scope},
+};
 use gpui::{
     App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Global,
     SharedString, Subscription, Task, TaskExt, WeakEntity,
@@ -60,7 +64,6 @@ use language::{
     proto::{deserialize_version, serialize_version},
 };
 use parking_lot::Mutex;
-use paths::home_dir;
 use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
 use postage::stream::Stream as _;
 use rpc::{
@@ -75,7 +78,7 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::{BTreeSet, HashSet, VecDeque, hash_map::Entry},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     future::Future,
     mem,
     ops::Range,
@@ -113,7 +116,7 @@ pub struct GitStore {
     parked_repositories: Vec<ParkedRepository>,
     diff_base: GitDiffBaseSetting,
     display_diffs: HashMap<RepositoryId, DisplayDiff>,
-    worktree_ids: HashMap<RepositoryId, HashSet<WorktreeId>>,
+    worktree_entries: HashMap<RepositoryId, HashSet<(WorktreeId, ProjectEntryId)>>,
     active_repo_id: Option<RepositoryId>,
     loading_diffs:
         HashMap<(BufferId, DiffKind), Shared<Task<Result<Entity<BufferDiff>, Arc<anyhow::Error>>>>>,
@@ -133,9 +136,28 @@ pub const MAX_CONCURRENT_OBJECT_READS: usize = 16;
 /// repositories a scan of the whole repository is cheaper than this many paths.
 const MAX_SCOPED_STATUS_PATHS: usize = 64;
 
+const GIT_CHANGE_COLLECTION_INTERVAL: Duration = Duration::from_millis(100);
+
+fn merge_repository_changes(pending: &mut Changes, changes: Changes) {
+    pending.references |= changes.references;
+    pending.index |= changes.index;
+    pending.configuration |= changes.configuration;
+    pending.ignores |= changes.ignores;
+    pending.attributes |= changes.attributes;
+    pending.operations |= changes.operations;
+    pending.layout |= changes.layout;
+    match (pending.worktree.as_mut(), changes.worktree) {
+        (_, Some(Scope::All)) => pending.worktree = Some(Scope::All),
+        (Some(Scope::Paths(pending)), Some(Scope::Paths(mut paths))) => pending.append(&mut paths),
+        (None, Some(scope)) => pending.worktree = Some(scope),
+        _ => {}
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ParkedRepository {
     worktree_id: WorktreeId,
+    work_directory_id: ProjectEntryId,
     work_directory_abs_path: Arc<Path>,
     dot_git_abs_path: Arc<Path>,
     repository_dir_abs_path: Arc<Path>,
@@ -845,7 +867,12 @@ pub struct Repository {
     // For a local repository, holds paths that have had worktree events since the last status scan completed,
     // and that should be examined during the next status scan.
     paths_needing_status_update: Vec<Vec<RepoPath>>,
-    job_sender: mpsc::UnboundedSender<GitJob>,
+    changes_needing_update: Changes,
+    monitoring: bool,
+    _monitor_task: Option<Task<()>>,
+    remote_job_sender: Option<mpsc::UnboundedSender<GitJob>>,
+    pending_local_jobs: VecDeque<GitJob>,
+    async_cx: AsyncApp,
     _worker_task: Task<()>,
     active_jobs: HashMap<JobId, JobInfo>,
     job_debug_queue: job_debug_queue::GitJobDebugQueue,
@@ -927,6 +954,12 @@ pub struct LocalRepositoryState {
     pub fs: Arc<dyn Fs>,
     pub backend: Arc<dyn GitRepository>,
     pub environment: Arc<HashMap<String, String>>,
+    // For linked worktrees and submodules the resolved Git directory can be
+    // outside the checkout. Reopen through the original gitfile to follow moves.
+    open_path: PathBuf,
+    system_git_binary_path: Option<PathBuf>,
+    // Git jobs reopen their backend, but status reads share the monitor's checkout cache.
+    status_backend: Arc<dyn GitRepository>,
 }
 
 impl LocalRepositoryState {
@@ -958,16 +991,51 @@ impl LocalRepositoryState {
                                 .ok()
                         })
                         .or_else(|| which::which("git").ok());
-                    fs.open_repo(&dot_git_abs_path, system_git_binary_path.as_deref())
-                        .with_context(|| format!("opening repository at {dot_git_abs_path:?}"))
+                    let worktree_dot_git_path = work_directory_abs_path.join(".git");
+                    let open_dot_git_path = if fs
+                        .metadata(&worktree_dot_git_path)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_some())
+                    {
+                        worktree_dot_git_path
+                    } else {
+                        dot_git_abs_path.to_path_buf()
+                    };
+                    let backend = fs
+                        .open_repo(&open_dot_git_path, system_git_binary_path.as_deref())
+                        .with_context(|| format!("opening repository at {open_dot_git_path:?}"))?;
+                    anyhow::Ok((backend, system_git_binary_path, open_dot_git_path))
                 }
             })
             .await?;
+        let (backend, system_git_binary_path, open_path) = backend;
         backend.set_trusted(is_trusted);
+        log::info!(
+            "initialized Git repository from {open_path:?}: git dir {:?}, work directory {:?}, common dir {:?}",
+            backend.path(),
+            backend.working_directory_path(),
+            backend.main_repository_path(),
+        );
         Ok(LocalRepositoryState {
+            status_backend: backend.clone(),
             backend,
             environment: Arc::new(environment),
             fs,
+            open_path,
+            system_git_binary_path,
+        })
+    }
+
+    fn reopen(&self) -> anyhow::Result<Self> {
+        let open_path = &self.open_path;
+        let backend = self
+            .fs
+            .open_repo(open_path, self.system_git_binary_path.as_deref())
+            .with_context(|| format!("reopening repository at {open_path:?}"))?;
+        backend.set_trusted(self.backend.is_trusted());
+        Ok(Self {
+            backend,
+            ..self.clone()
         })
     }
 }
@@ -1026,8 +1094,7 @@ pub struct JobsUpdated;
 #[derive(Debug)]
 pub enum GitStoreEvent {
     ActiveRepositoryChanged(Option<RepositoryId>),
-    /// Bool is true when the repository that's updated is the active repository
-    RepositoryUpdated(RepositoryId, RepositoryEvent, bool),
+    RepositoryUpdated(RepositoryId, RepositoryEvent),
     RepositoryAdded,
     RepositoryRemoved(RepositoryId),
     IndexWriteError(anyhow::Error),
@@ -1066,65 +1133,90 @@ impl GitStore {
         let _fs_watches = if fs.is_fake() {
             Box::new([])
         } else {
-            [
-                git_xdg_config_path(std::env::var_os("XDG_CONFIG_HOME")),
-                home_dir().join(".gitconfig"),
-            ]
-            .into_iter()
-            .map(|path| {
-                let fs = fs.clone();
+            [gix::config::Source::Git, gix::config::Source::User]
+                .into_iter()
+                .filter_map(|source| {
+                    gix::config_path(source, &gix::open::Options::default()).log_err()
+                })
+                .map(|path| {
+                    let fs = fs.clone();
 
-                cx.spawn(async move |this, cx| {
-                    let watcher = fs.watch(&path, Duration::from_millis(100));
-                    let (mut watcher, _) = watcher.await;
-                    while let Some(_) = watcher.next().await {
-                        let Ok(_) = this.update(cx, |this, cx| {
-                            let GitStoreState::Local {
-                                project_environment,
-                                fs,
-                                ..
-                            } = &this.state
-                            else {
+                    cx.spawn(async move |this, cx| {
+                        let (mut watcher, _) =
+                            fs.watch_file(&path, GIT_CHANGE_COLLECTION_INTERVAL).await;
+                        while watcher.next().await.is_some() {
+                            let Ok(()) = this.update(cx, |this, cx| {
+                                let GitStoreState::Local {
+                                    project_environment,
+                                    fs,
+                                    ..
+                                } = &this.state
+                                else {
+                                    return;
+                                };
+                                let project_environment = project_environment.downgrade();
+                                let fs = fs.clone();
+                                let repositories_to_reinitialize = this
+                                    .repositories
+                                    .iter()
+                                    .filter_map(|(repository_id, repository)| {
+                                        matches!(
+                                            repository
+                                                .read(cx)
+                                                .repository_state
+                                                .clone()
+                                                .now_or_never(),
+                                            Some(Err(_))
+                                        )
+                                        .then_some((*repository_id, repository.clone()))
+                                    })
+                                    .collect::<Vec<_>>();
+                                // Active repositories watch configuration through gitoxide; keep recovery for safe.directory failures.
+                                if repositories_to_reinitialize.is_empty() {
+                                    return;
+                                }
+                                let trusted_worktrees = TrustedWorktrees::try_get_global(cx);
+                                for (repository_id, repository) in repositories_to_reinitialize {
+                                    let is_trusted = match (
+                                        trusted_worktrees.as_ref(),
+                                        this.worktree_entries.get(&repository_id),
+                                    ) {
+                                        (Some(trusted_worktrees), Some(entries)) => {
+                                            entries.iter().any(|(worktree_id, _)| {
+                                                trusted_worktrees.update(
+                                                    cx,
+                                                    |trusted_worktrees, cx| {
+                                                        trusted_worktrees.can_trust(
+                                                            &this.worktree_store,
+                                                            *worktree_id,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )
+                                            })
+                                        }
+                                        _ => false,
+                                    };
+                                    repository.update(cx, |repository, cx| {
+                                        repository.reinitialize_local_state(
+                                            project_environment.clone(),
+                                            fs.clone(),
+                                            is_trusted,
+                                            cx,
+                                        );
+                                        repository.schedule_scan(None, cx);
+                                    });
+                                    this.refresh_diff_base_for_repo(repository_id, cx);
+                                }
+                                cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
+                            }) else {
                                 return;
                             };
-                            let project_environment = project_environment.downgrade();
-                            let fs = fs.clone();
-                            let repositories_to_respawn = this
-                                .repositories
-                                .iter()
-                                .filter_map(|(repository_id, repo)| {
-                                    repo.read(cx)
-                                        .job_sender
-                                        .is_closed()
-                                        .then_some((*repository_id, repo.clone()))
-                                })
-                                .collect::<Vec<_>>();
-                            for (repository_id, repo) in repositories_to_respawn {
-                                let is_trusted = this.repository_is_trusted(repository_id, cx);
-                                repo.update(cx, |repo, cx| {
-                                    repo.respawn_local_worker(
-                                        project_environment.clone(),
-                                        fs.clone(),
-                                        is_trusted,
-                                        cx,
-                                    );
-                                    repo.schedule_scan(None, cx);
-                                })
-                            }
-                            let display_repo_ids =
-                                this.display_diffs.keys().copied().collect::<Vec<_>>();
-                            for repository_id in display_repo_ids {
-                                this.refresh_diff_base_for_repo(repository_id, cx);
-                            }
-                            cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
-                        }) else {
-                            return;
-                        };
-                    }
+                        }
+                    })
                 })
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
         };
 
         Self::new(
@@ -1196,7 +1288,7 @@ impl GitStore {
             parked_repositories: Vec::new(),
             diff_base: diff_base_setting,
             display_diffs: HashMap::default(),
-            worktree_ids: HashMap::default(),
+            worktree_entries: HashMap::default(),
             active_repo_id: None,
             _subscriptions,
             loading_diffs: HashMap::default(),
@@ -2590,6 +2682,13 @@ impl GitStore {
 
         match event {
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, updated_entries) => {
+                if self
+                    .repositories
+                    .values()
+                    .all(|repo| repo.read(cx).monitoring)
+                {
+                    return;
+                }
                 if let Some(worktree) = self
                     .worktree_store
                     .read(cx)
@@ -2604,7 +2703,9 @@ impl GitStore {
                         let paths_by_git_repo = paths_by_git_repo.await;
                         for (repo, paths) in paths_by_git_repo {
                             repo.update(cx, |repo, cx| {
-                                repo.paths_changed(paths, downstream.clone(), cx);
+                                if !repo.monitoring {
+                                    repo.paths_changed(paths, downstream.clone(), cx);
+                                }
                             });
                         }
                     })
@@ -2633,11 +2734,12 @@ impl GitStore {
                 self.parked_repositories
                     .retain(|parked| parked.worktree_id != *worktree_id);
                 let repos_without_worktree: Vec<RepositoryId> = self
-                    .worktree_ids
+                    .worktree_entries
                     .iter_mut()
-                    .filter_map(|(repo_id, worktree_ids)| {
-                        worktree_ids.remove(worktree_id);
-                        if worktree_ids.is_empty() {
+                    .filter_map(|(repo_id, worktree_entries)| {
+                        worktree_entries
+                            .retain(|(entry_worktree_id, _)| entry_worktree_id != worktree_id);
+                        if worktree_entries.is_empty() {
                             Some(*repo_id)
                         } else {
                             None
@@ -2651,7 +2753,7 @@ impl GitStore {
                 for repo_id in &repos_without_worktree {
                     self.display_diffs.remove(repo_id);
                     self.repositories.remove(repo_id);
-                    self.worktree_ids.remove(repo_id);
+                    self.worktree_entries.remove(repo_id);
                     if let Some(updates_tx) =
                         downstream.as_ref().map(|downstream| &downstream.updates_tx)
                     {
@@ -2715,30 +2817,11 @@ impl GitStore {
             self.refresh_diff_base_for_repo(id, cx);
         }
 
-        cx.emit(GitStoreEvent::RepositoryUpdated(
-            id,
-            event.clone(),
-            self.active_repo_id == Some(id),
-        ))
+        cx.emit(GitStoreEvent::RepositoryUpdated(id, event.clone()))
     }
 
     fn on_jobs_updated(&mut self, _: Entity<Repository>, _: &JobsUpdated, cx: &mut Context<Self>) {
         cx.emit(GitStoreEvent::JobsUpdated)
-    }
-
-    fn repository_is_trusted(&self, repository_id: RepositoryId, cx: &mut Context<Self>) -> bool {
-        let Some(worktree_ids) = self.worktree_ids.get(&repository_id) else {
-            return false;
-        };
-        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
-            return false;
-        };
-
-        worktree_ids.iter().any(|worktree_id| {
-            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
-                trusted_worktrees.can_trust(&self.worktree_store, *worktree_id, cx)
-            })
-        })
     }
 
     /// Update our list of repositories and schedule git scans in response to a notification from a worktree,
@@ -2771,29 +2854,45 @@ impl GitStore {
         for update in sorted_updates {
             self.retarget_parked_repositories(update);
 
-            if let Some((repo_id, existing)) = self
+            let worktree_entry = (worktree_id, update.work_directory_id);
+            let existing = self
                 .repositories
                 .iter()
-                .find(|(_, repo)| {
-                    let existing_work_directory_abs_path = &repo.read(cx).work_directory_abs_path;
-                    Some(existing_work_directory_abs_path)
-                        == update.old_work_directory_abs_path.as_ref()
-                        || Some(existing_work_directory_abs_path)
-                            == update.new_work_directory_abs_path.as_ref()
+                .find(|(id, _)| {
+                    self.worktree_entries
+                        .get(id)
+                        .is_some_and(|entries| entries.contains(&worktree_entry))
                 })
-                .map(|(id, repo)| (*id, repo.clone()))
-            {
+                .or_else(|| {
+                    self.repositories.iter().find(|(_, repo)| {
+                        let existing_work_directory_abs_path =
+                            &repo.read(cx).work_directory_abs_path;
+                        Some(existing_work_directory_abs_path)
+                            == update.old_work_directory_abs_path.as_ref()
+                            || Some(existing_work_directory_abs_path)
+                                == update.new_work_directory_abs_path.as_ref()
+                    })
+                })
+                .map(|(id, repo)| (*id, repo.clone()));
+            if let Some((repo_id, existing)) = existing {
                 if let Some(new_work_directory_abs_path) =
                     update.new_work_directory_abs_path.clone()
                 {
-                    let mut merged_worktree_ids = self.take_parked_at(&new_work_directory_abs_path);
-                    merged_worktree_ids.insert(worktree_id);
-                    self.worktree_ids
+                    let mut merged_worktree_entries =
+                        self.take_parked_at(&new_work_directory_abs_path);
+                    merged_worktree_entries.insert(worktree_entry);
+                    self.worktree_entries
                         .entry(repo_id)
                         .or_default()
-                        .extend(merged_worktree_ids);
-                    let path_changed = update.old_work_directory_abs_path.as_ref()
-                        != update.new_work_directory_abs_path.as_ref();
+                        .extend(merged_worktree_entries);
+                    let previous = &existing.read(cx).snapshot;
+                    let path_changed = previous.work_directory_abs_path
+                        != new_work_directory_abs_path
+                        || update.dot_git_abs_path.as_ref() != Some(&previous.dot_git_abs_path)
+                        || update.repository_dir_abs_path.as_ref()
+                            != Some(&previous.repository_dir_abs_path)
+                        || update.common_dir_abs_path.as_ref()
+                            != Some(&previous.common_dir_abs_path);
                     if path_changed
                         && let Some(dot_git_abs_path) = update.dot_git_abs_path.clone()
                         && let Some(repository_dir_abs_path) =
@@ -2815,14 +2914,15 @@ impl GitStore {
                         });
                     } else {
                         existing.update(cx, |existing, cx| {
-                            existing.snapshot.work_directory_abs_path = new_work_directory_abs_path;
-                            existing.schedule_scan(updates_tx.clone(), cx);
+                            if !existing.monitoring {
+                                existing.schedule_scan(updates_tx.clone(), cx);
+                            }
                         });
                     }
                 } else {
-                    if let Some(worktree_ids) = self.worktree_ids.get_mut(&repo_id) {
-                        worktree_ids.remove(&worktree_id);
-                        if worktree_ids.is_empty() {
+                    if let Some(worktree_entries) = self.worktree_entries.get_mut(&repo_id) {
+                        worktree_entries.remove(&worktree_entry);
+                        if worktree_entries.is_empty() {
                             removed_ids.push(repo_id);
                         }
                     }
@@ -2844,6 +2944,7 @@ impl GitStore {
                 };
                 let parked_repository = ParkedRepository {
                     worktree_id,
+                    work_directory_id: update.work_directory_id,
                     work_directory_abs_path: work_directory_abs_path.clone(),
                     dot_git_abs_path: dot_git_abs_path.clone(),
                     repository_dir_abs_path: repository_dir_abs_path.clone(),
@@ -2852,8 +2953,7 @@ impl GitStore {
                 if self.should_park_repository(&parked_repository, &worktree, cx) {
                     self.parked_repositories.retain(|parked| {
                         parked.worktree_id != parked_repository.worktree_id
-                            || parked.work_directory_abs_path
-                                != parked_repository.work_directory_abs_path
+                            || parked.work_directory_id != parked_repository.work_directory_id
                     });
                     self.parked_repositories.push(parked_repository);
                 } else {
@@ -2869,6 +2969,7 @@ impl GitStore {
             }
             self.display_diffs.remove(&id);
             self.repositories.remove(&id);
+            self.worktree_entries.remove(&id);
             if let Some(updates_tx) = updates_tx.as_ref() {
                 updates_tx
                     .unbounded_send(DownstreamUpdate::RemoveRepository(id))
@@ -2895,14 +2996,18 @@ impl GitStore {
                     &update.repository_dir_abs_path,
                     &update.common_dir_abs_path,
                 ) {
-                    for worktree_id in self.take_parked_at(old_work_directory_abs_path) {
+                    for (worktree_id, work_directory_id) in
+                        self.take_parked_at(old_work_directory_abs_path)
+                    {
                         let already_parked = self.parked_repositories.iter().any(|parked| {
                             parked.worktree_id == worktree_id
+                                && parked.work_directory_id == work_directory_id
                                 && parked.work_directory_abs_path == *new_work_directory_abs_path
                         });
                         if !already_parked {
                             self.parked_repositories.push(ParkedRepository {
                                 worktree_id,
+                                work_directory_id,
                                 work_directory_abs_path: new_work_directory_abs_path.clone(),
                                 dot_git_abs_path: dot_git_abs_path.clone(),
                                 repository_dir_abs_path: repository_dir_abs_path.clone(),
@@ -2974,17 +3079,20 @@ impl GitStore {
             .is_some()
     }
 
-    fn take_parked_at(&mut self, work_directory_abs_path: &Path) -> HashSet<WorktreeId> {
-        let mut worktree_ids = HashSet::default();
+    fn take_parked_at(
+        &mut self,
+        work_directory_abs_path: &Path,
+    ) -> HashSet<(WorktreeId, ProjectEntryId)> {
+        let mut worktree_entries = HashSet::default();
         self.parked_repositories.retain(|parked| {
             if parked.work_directory_abs_path.as_ref() == work_directory_abs_path {
-                worktree_ids.insert(parked.worktree_id);
+                worktree_entries.insert((parked.worktree_id, parked.work_directory_id));
                 false
             } else {
                 true
             }
         });
-        worktree_ids
+        worktree_entries
     }
 
     fn activate_parked_repositories(
@@ -3024,15 +3132,15 @@ impl GitStore {
         if !matches!(self.state, GitStoreState::Local { .. }) {
             return;
         }
-        let mut worktree_ids = self.take_parked_at(&repository.work_directory_abs_path);
-        worktree_ids.insert(repository.worktree_id);
+        let mut worktree_entries = self.take_parked_at(&repository.work_directory_abs_path);
+        worktree_entries.insert((repository.worktree_id, repository.work_directory_id));
         if let Some((&existing_id, _)) = self.repositories.iter().find(|(_, existing)| {
             existing.read(cx).work_directory_abs_path == repository.work_directory_abs_path
         }) {
-            self.worktree_ids
+            self.worktree_entries
                 .entry(existing_id)
                 .or_default()
-                .extend(worktree_ids);
+                .extend(worktree_entries);
             self.activate_parked_repositories_under(&repository.work_directory_abs_path, cx);
             return;
         }
@@ -3090,7 +3198,7 @@ impl GitStore {
         self._subscriptions
             .push(cx.subscribe(&repo, Self::on_jobs_updated));
         self.repositories.insert(id, repo);
-        self.worktree_ids.insert(id, worktree_ids);
+        self.worktree_entries.insert(id, worktree_entries);
         cx.emit(GitStoreEvent::RepositoryAdded);
         self.refresh_diff_base_for_repo(id, cx);
         self.active_repo_id.get_or_insert_with(|| {
@@ -3160,10 +3268,10 @@ impl GitStore {
             TrustedWorktreesEvent::Restricted(_, restricted_paths) => (false, restricted_paths),
         };
 
-        for (repo_id, worktree_ids) in &self.worktree_ids {
-            if worktree_ids
+        for (repo_id, worktree_entries) in &self.worktree_entries {
+            if worktree_entries
                 .iter()
-                .any(|worktree_id| event_paths.contains(&PathTrust::Worktree(*worktree_id)))
+                .any(|(worktree_id, _)| event_paths.contains(&PathTrust::Worktree(*worktree_id)))
             {
                 if let Some(repo) = self.repositories.get(repo_id) {
                     let repository_state = repo.read(cx).repository_state.clone();
@@ -3188,6 +3296,25 @@ impl GitStore {
             BufferStoreEvent::BufferAdded(buffer) => {
                 self.activate_parked_repositories_for_buffer(buffer, cx);
                 cx.subscribe(buffer, |this, buffer, event, cx| {
+                    if let BufferEvent::Reloaded = event {
+                        let buffer_id = buffer.read(cx).remote_id();
+                        if let Some((repo, repo_path)) =
+                            this.repository_and_path_for_buffer_id(buffer_id, cx)
+                        {
+                            let downstream = match &this.state {
+                                GitStoreState::Local { downstream, .. } => downstream
+                                    .as_ref()
+                                    .map(|downstream| downstream.updates_tx.clone()),
+                                GitStoreState::Remote { .. } => None,
+                            };
+                            repo.update(cx, |repo, cx| {
+                                if !repo.monitoring {
+                                    repo.paths_changed(vec![repo_path], downstream, cx);
+                                }
+                            });
+                        }
+                    }
+
                     if let BufferEvent::LanguageChanged(_) = event {
                         let buffer_id = buffer.read(cx).remote_id();
                         if let Some(diff_state) = this.diffs.get(&buffer_id) {
@@ -3349,10 +3476,12 @@ impl GitStore {
         for repository in self.repositories.values() {
             repository.update(cx, |repository, cx| {
                 let repo_abs_path = &repository.work_directory_abs_path;
-                if changed_repos.iter().any(|update| {
-                    update.old_work_directory_abs_path.as_ref() == Some(repo_abs_path)
-                        || update.new_work_directory_abs_path.as_ref() == Some(repo_abs_path)
-                }) {
+                if !repository.monitoring
+                    && changed_repos.iter().any(|update| {
+                        update.old_work_directory_abs_path.as_ref() == Some(repo_abs_path)
+                            || update.new_work_directory_abs_path.as_ref() == Some(repo_abs_path)
+                    })
+                {
                     repository.reload_buffer_diff_bases(cx);
                 }
             });
@@ -3391,11 +3520,13 @@ impl GitStore {
     ) -> Option<Arc<Path>> {
         self.active_repo_id
             .iter()
-            .chain(self.worktree_ids.keys())
+            .chain(self.worktree_entries.keys())
             .find(|repo_id| {
-                self.worktree_ids
-                    .get(repo_id)
-                    .is_some_and(|ids| ids.contains(&worktree_id))
+                self.worktree_entries.get(repo_id).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|(entry_worktree_id, _)| *entry_worktree_id == worktree_id)
+                })
             })
             .and_then(|repo_id| self.repositories.get(repo_id))
             .and_then(|repo| {
@@ -3434,7 +3565,7 @@ impl GitStore {
                 let repo_path = repo.read(cx).abs_path_to_repo_path(&abs_path)?;
                 Some((repo.clone(), repo_path))
             })
-            .max_by_key(|(repo, _)| repo.read(cx).work_directory_abs_path.clone())
+            .max_by_key(|(repo, _)| repo.read(cx).work_directory_abs_path.components().count())
     }
 
     pub fn git_init(
@@ -6672,13 +6803,15 @@ impl Repository {
             .cloned()
     }
 
-    fn respawn_local_worker(
+    fn reinitialize_local_state(
         &mut self,
         project_environment: WeakEntity<ProjectEnvironment>,
         fs: Arc<dyn Fs>,
         is_trusted: bool,
         cx: &mut Context<Self>,
     ) {
+        self.monitoring = !fs.is_fake();
+        self._monitor_task = None;
         let work_directory_abs_path = self.snapshot.work_directory_abs_path.clone();
         let dot_git_abs_path = self.snapshot.dot_git_abs_path.clone();
 
@@ -6696,8 +6829,8 @@ impl Repository {
                 .map_err(|err| format!("{err:#}"))
             })
             .shared();
-        self.job_sender.close_channel();
         self._worker_task = Task::ready(());
+        self.pending_local_jobs.clear();
         // Loads queued on the old worker are canceled with it, so later loads need a new job.
         self.pending_diff_base_loads = Default::default();
         self.active_jobs.clear();
@@ -6705,12 +6838,21 @@ impl Repository {
             .mark_unfinished_complete(job_debug_queue::CompletedJobStatus::Skipped);
         cx.notify();
 
-        let (job_sender, worker_task) = Repository::spawn_local_git_worker(state.clone(), cx);
-        self.job_sender = job_sender;
-        self._worker_task = worker_task;
+        self._monitor_task = self
+            .monitoring
+            .then(|| Self::spawn_monitor(state.clone(), cx));
         self.repository_state = cx
-            .spawn(async move |_, _| {
+            .spawn(async move |_, cx| {
                 let state = state.await?;
+                if let Some(git_hosting_provider_registry) =
+                    cx.update(|cx| GitHostingProviderRegistry::try_global(cx))
+                {
+                    git_hosting_providers::register_additional_providers(
+                        git_hosting_provider_registry,
+                        state.backend.clone(),
+                    )
+                    .await;
+                }
                 Ok(RepositoryState::Local(state))
             })
             .shared();
@@ -6731,7 +6873,7 @@ impl Repository {
         self.snapshot.dot_git_abs_path = dot_git_abs_path;
         self.snapshot.repository_dir_abs_path = repository_dir_abs_path;
         self.snapshot.common_dir_abs_path = common_dir_abs_path;
-        self.respawn_local_worker(project_environment, fs, is_trusted, cx);
+        self.reinitialize_local_state(project_environment, fs, is_trusted, cx);
     }
 
     fn local(
@@ -6781,8 +6923,13 @@ impl Repository {
             commit_message_buffer: None,
             askpass_delegates: Default::default(),
             paths_needing_status_update: Default::default(),
+            changes_needing_update: Changes::default(),
+            monitoring: false,
+            _monitor_task: None,
             latest_askpass_id: 0,
-            job_sender: mpsc::unbounded().0,
+            remote_job_sender: None,
+            pending_local_jobs: VecDeque::new(),
+            async_cx: cx.to_async(),
             job_id: 0,
             pending_diff_base_loads: Default::default(),
             active_jobs: Default::default(),
@@ -6792,7 +6939,7 @@ impl Repository {
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
         };
-        repo.respawn_local_worker(project_environment, fs, is_trusted, cx);
+        repo.reinitialize_local_state(project_environment, fs, is_trusted, cx);
         cx.subscribe_self(Self::handle_subscribe_self).detach();
         repo
     }
@@ -6832,7 +6979,12 @@ impl Repository {
             object_read_limiter,
             pending_ops: Default::default(),
             paths_needing_status_update: Default::default(),
-            job_sender,
+            changes_needing_update: Changes::default(),
+            monitoring: false,
+            _monitor_task: None,
+            remote_job_sender: Some(job_sender),
+            pending_local_jobs: VecDeque::new(),
+            async_cx: cx.to_async(),
             _worker_task: worker_task,
             repository_state,
             askpass_delegates: Default::default(),
@@ -7102,46 +7254,136 @@ impl Repository {
         let key_label = key.as_ref().map(format_job_key);
         self.job_debug_queue.add(job_id, description, key_label);
 
-        self.job_sender
-            .unbounded_send(GitJob {
-                id: job_id,
-                key,
-                job: Box::new(move |state, cx: &mut AsyncApp| {
-                    let job = job(state, cx.clone());
-                    cx.spawn(async move |cx| {
-                        this.update(cx, |this, cx| {
-                            this.job_debug_queue.mark_running(job_id);
-                            if let Some(s) = status {
-                                this.active_jobs.insert(
-                                    job_id,
-                                    JobInfo {
-                                        start: Instant::now(),
-                                        message: s,
-                                    },
-                                );
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-
-                        let result = job.await;
-
-                        this.update(cx, |this, cx| {
-                            this.job_debug_queue.mark_complete(
+        let git_job = GitJob {
+            id: job_id,
+            key,
+            job: Box::new(move |state, cx: &mut AsyncApp| {
+                let job = job(state, cx.clone());
+                cx.spawn(async move |cx| {
+                    this.update(cx, |this, cx| {
+                        this.job_debug_queue.mark_running(job_id);
+                        if let Some(s) = status {
+                            this.active_jobs.insert(
                                 job_id,
-                                job_debug_queue::CompletedJobStatus::Finished,
+                                JobInfo {
+                                    start: Instant::now(),
+                                    message: s,
+                                },
                             );
-                            this.active_jobs.remove(&job_id);
+                        }
+                        cx.notify();
+                    })
+                    .log_err();
+
+                    let result = job.await;
+
+                    this.update(cx, |this, cx| {
+                        this.job_debug_queue
+                            .mark_complete(job_id, job_debug_queue::CompletedJobStatus::Finished);
+                        this.active_jobs.remove(&job_id);
+                        cx.notify();
+                    })
+                    .log_err();
+
+                    if result_tx.send(result).is_err() {
+                        log::debug!("Git job {description:?} result receiver was dropped");
+                    }
+                })
+            }),
+        };
+
+        if let Some(job_sender) = &mut self.remote_job_sender {
+            if let Err(error) = job_sender.unbounded_send(git_job) {
+                log::error!("failed to enqueue Git job {description:?}: {error}");
+                self.job_debug_queue
+                    .mark_complete(job_id, job_debug_queue::CompletedJobStatus::Skipped);
+            }
+        } else {
+            self.pending_local_jobs.push_back(git_job);
+            self.start_local_git_jobs();
+        }
+        result_rx
+    }
+
+    fn start_local_git_jobs(&mut self) {
+        if !self._worker_task.is_ready() {
+            return;
+        }
+
+        let this = self.this.clone();
+        let repository_state = self.repository_state.clone();
+        self._worker_task = self.async_cx.spawn(async move |cx| {
+            let local_state = match repository_state.await {
+                Ok(RepositoryState::Local(state)) => state,
+                Ok(RepositoryState::Remote(_)) => {
+                    log::error!("local Git job queue has remote repository state");
+                    return;
+                }
+                Err(error) => {
+                    log::error!("failed to initialize local Git repository: {error}");
+                    this.update(cx, |repository, cx| {
+                        while let Some(job) = repository.pending_local_jobs.pop_front() {
+                            repository.job_debug_queue.mark_complete(
+                                job.id,
+                                job_debug_queue::CompletedJobStatus::Skipped,
+                            );
+                        }
+                        cx.notify();
+                    })
+                    .log_err();
+                    return;
+                }
+            };
+
+            loop {
+                let job = match this.update(cx, |repository, cx| repository.next_local_job(cx)) {
+                    Ok(Some(job)) => job,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::debug!("local Git repository was dropped: {error}");
+                        break;
+                    }
+                };
+                let state = cx
+                    .background_spawn({
+                        let local_state = local_state.clone();
+                        async move { local_state.reopen() }
+                    })
+                    .await;
+                match state {
+                    Ok(state) => (job.job)(RepositoryState::Local(state), cx).await,
+                    Err(error) => {
+                        log::error!("failed to open repository for Git job: {error:#}");
+                        this.update(cx, |repository, cx| {
+                            repository.job_debug_queue.mark_complete(
+                                job.id,
+                                job_debug_queue::CompletedJobStatus::Skipped,
+                            );
                             cx.notify();
                         })
-                        .ok();
+                        .log_err();
+                    }
+                }
+            }
+        });
+    }
 
-                        result_tx.send(result).ok();
-                    })
-                }),
-            })
-            .ok();
-        result_rx
+    fn next_local_job(&mut self, cx: &mut Context<Self>) -> Option<GitJob> {
+        while let Some(job) = self.pending_local_jobs.pop_front() {
+            if let Some(current_key) = &job.key
+                && self
+                    .pending_local_jobs
+                    .iter()
+                    .any(|other_job| other_job.key.as_ref() == Some(current_key))
+            {
+                self.job_debug_queue
+                    .mark_complete(job.id, job_debug_queue::CompletedJobStatus::Skipped);
+                cx.notify();
+                continue;
+            }
+            return Some(job);
+        }
+        None
     }
 
     pub fn set_as_active_repository(&self, cx: &mut Context<Self>) {
@@ -7157,8 +7399,7 @@ impl Repository {
             else {
                 return;
             };
-            git_store.active_repo_id = Some(id);
-            cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
+            git_store.set_active_repo_id(id, cx);
         });
     }
 
@@ -10370,6 +10611,29 @@ impl Repository {
         updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
         cx: &mut Context<Self>,
     ) {
+        self.schedule_scan_with_changes(
+            Changes {
+                references: true,
+                index: true,
+                configuration: true,
+                ignores: true,
+                attributes: true,
+                operations: true,
+                layout: true,
+                worktree: Some(Scope::All),
+            },
+            updates_tx,
+            cx,
+        );
+    }
+
+    fn schedule_scan_with_changes(
+        &mut self,
+        changes: Changes,
+        updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
+        cx: &mut Context<Self>,
+    ) {
+        merge_repository_changes(&mut self.changes_needing_update, changes);
         let this = cx.weak_entity();
         let _ = self.send_keyed_job(
             "schedule_scan",
@@ -10381,10 +10645,19 @@ impl Repository {
                 let Some(this) = this.upgrade() else {
                     return Ok(());
                 };
-                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
+                let RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    status_backend,
+                    ..
+                }) = state
+                else {
                     bail!("not a local repository")
                 };
-                let snapshot = compute_snapshot(this.clone(), backend.clone(), &mut cx).await;
+                let changes = this.update(&mut cx, |this, _| {
+                    mem::take(&mut this.changes_needing_update)
+                });
+                let snapshot =
+                    compute_snapshot(this.clone(), backend, status_backend, changes, &mut cx).await;
                 this.update(&mut cx, |this, cx| {
                     this.clear_pending_ops(cx);
                 });
@@ -10398,58 +10671,162 @@ impl Repository {
         );
     }
 
-    fn spawn_local_git_worker(
+    fn spawn_monitor(
         state: Shared<Task<Result<LocalRepositoryState, String>>>,
         cx: &mut Context<Self>,
-    ) -> (mpsc::UnboundedSender<GitJob>, Task<()>) {
-        let (job_tx, mut job_rx) = mpsc::unbounded::<GitJob>();
-
-        let worker_task = cx.spawn(async move |this, cx| {
+    ) -> Task<()> {
+        let (changes_tx, changes_rx) = async_channel::bounded(1);
+        let executor = cx.background_executor().clone();
+        let monitor_task = cx.background_spawn(async move {
             let Some(state) = state.await.log_err() else {
                 return;
             };
-            if let Some(git_hosting_provider_registry) =
-                cx.update(|cx| GitHostingProviderRegistry::try_global(cx))
-            {
-                git_hosting_providers::register_additional_providers(
-                    git_hosting_provider_registry,
-                    state.backend.clone(),
-                )
-                .await;
-            }
-            let state = RepositoryState::Local(state);
-            let mut jobs = VecDeque::new();
+            let monitor_dependencies = || {
+                paths::global_gitignore_path()
+                    .into_iter()
+                    .map(|path| gix::notify::InvalidationPath {
+                        path,
+                        changes: Changes {
+                            ignores: true,
+                            ..Changes::default()
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut monitor = loop {
+                match state.backend.monitor(&monitor_dependencies()) {
+                    Ok(Some(monitor)) => break monitor,
+                    Ok(None) => return,
+                    Err(error) => log::error!("starting repository monitor: {error:#}"),
+                }
+                executor.timer(Duration::from_secs(5)).await;
+            };
             loop {
-                while let Ok(next_job) = job_rx.try_recv() {
-                    jobs.push_back(next_job);
+                let mut outcome = state.backend.service_monitor(&mut monitor);
+                for error in outcome.errors {
+                    log::error!("repository monitor: {error:#}");
                 }
-
-                if let Some(job) = jobs.pop_front() {
-                    if let Some(current_key) = &job.key
-                        && jobs
-                            .iter()
-                            .any(|other_job| other_job.key.as_ref() == Some(current_key))
-                    {
-                        let skipped_job_id = job.id;
-                        this.update(cx, |repo, _| {
-                            repo.job_debug_queue.mark_complete(
-                                skipped_job_id,
-                                job_debug_queue::CompletedJobStatus::Skipped,
-                            );
-                        })
-                        .ok();
-                        continue;
+                if !outcome.changes.is_empty() {
+                    // Query the final filesystem state after short-lived files have had time to disappear.
+                    executor.timer(GIT_CHANGE_COLLECTION_INTERVAL).await;
+                    let collected = state.backend.service_monitor(&mut monitor);
+                    for error in collected.errors {
+                        log::error!("repository monitor: {error:#}");
                     }
-                    (job.job)(state.clone(), cx).await;
-                } else if let Some(job) = job_rx.next().await {
-                    jobs.push_back(job);
-                } else {
-                    break;
+                    merge_repository_changes(&mut outcome.changes, collected.changes);
+                    if outcome.changes.configuration
+                        || outcome.changes.references
+                        || outcome.changes.layout
+                    {
+                        monitor
+                            .update_subscriptions(&monitor_dependencies())
+                            .context("updating repository monitor dependencies")
+                            .log_err();
+                    }
+                    if changes_tx.send(outcome.changes).await.is_err() {
+                        return;
+                    }
                 }
+                let Some(timeout) = monitor.next_timeout(Instant::now()) else {
+                    return;
+                };
+                executor.timer(timeout).await;
             }
         });
+        cx.spawn(async move |this, cx| {
+            let _monitor_task = monitor_task;
+            while let Ok(changes) = changes_rx.recv().await {
+                if this
+                    .update(cx, |this, cx| this.apply_monitor_changes(changes, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
 
-        (job_tx, worker_task)
+    fn apply_monitor_changes(&mut self, mut changes: Changes, cx: &mut Context<Self>) {
+        if changes.ignores || changes.configuration || changes.layout {
+            let git_store = self.git_store.clone();
+            let repository_id = self.id;
+            cx.defer(move |cx| {
+                git_store
+                    .read_with(cx, |git_store, cx| {
+                        let Some(entries) = git_store.worktree_entries.get(&repository_id) else {
+                            return;
+                        };
+                        for worktree in git_store.worktree_store.read(cx).worktrees() {
+                            if let Some(local) = worktree.read(cx).as_local()
+                                && entries
+                                    .iter()
+                                    .any(|(worktree_id, _)| *worktree_id == local.id())
+                            {
+                                drop(local.refresh_git_ignores());
+                            }
+                        }
+                    })
+                    .log_err();
+            });
+        }
+        let updates_tx = self
+            .git_store()
+            .and_then(|git_store| match &git_store.read(cx).state {
+                GitStoreState::Local { downstream, .. } => {
+                    downstream.as_ref().map(|state| state.updates_tx.clone())
+                }
+                _ => None,
+            });
+        if changes.references
+            || changes.index
+            || changes.configuration
+            || changes.attributes
+            || changes.layout
+        {
+            self.reload_buffer_diff_bases(cx);
+        }
+        if changes.references {
+            cx.emit(RepositoryEvent::TagsChanged);
+        }
+        if changes.configuration {
+            let git_store = self.git_store.clone();
+            let repository_id = self.id;
+            cx.defer(move |cx| {
+                git_store
+                    .update(cx, |git_store, cx| {
+                        git_store.refresh_diff_base_for_repo(repository_id, cx);
+                        cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
+                    })
+                    .log_err();
+            });
+        }
+        if changes.references
+            || changes.index
+            || changes.configuration
+            || changes.ignores
+            || changes.attributes
+            || changes.operations
+            || changes.layout
+            || matches!(changes.worktree, Some(Scope::All))
+        {
+            self.schedule_scan_with_changes(changes, updates_tx, cx);
+        } else if let Some(Scope::Paths(paths)) = changes.worktree.take() {
+            let paths = paths
+                .into_iter()
+                .map(|path| {
+                    Ok(RepoPath::from_rel_path(RelPath::from_unix_str(
+                        path.path.to_str()?,
+                    )?))
+                })
+                .collect::<Result<Vec<_>>>();
+            self.paths_changed(
+                paths
+                    .log_err()
+                    .unwrap_or_else(|| vec![RepoPath::from_rel_path(RelPath::empty())]),
+                updates_tx,
+                cx,
+            );
+        }
     }
 
     fn spawn_remote_git_worker(
@@ -10682,7 +11059,12 @@ impl Repository {
                         mem::take(&mut this.paths_needing_status_update),
                     )
                 })?;
-                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
+                let RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    status_backend,
+                    ..
+                }) = state
+                else {
                     bail!("not a local repository")
                 };
 
@@ -10705,7 +11087,7 @@ impl Repository {
                             ));
                         let changed_paths_vec = changed_paths.iter().cloned().collect::<Vec<_>>();
 
-                        let status_task = backend.status(&changed_paths_vec);
+                        let status_task = status_backend.status(&changed_paths_vec);
                         let diff_stat_future = |diff| {
                             if has_head {
                                 backend.diff_stat(diff, &changed_paths_vec)
@@ -11879,15 +12261,6 @@ async fn append_pattern_to_ignore_file(
     .await
 }
 
-fn git_xdg_config_path(xdg_config_home: Option<OsString>) -> PathBuf {
-    xdg_config_home
-        .filter(|config_home| !config_home.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"))
-        .join("git")
-        .join("config")
-}
-
 #[cfg(any(test, feature = "test-support"))]
 impl Repository {
     pub fn set_branch_list_for_test(&mut self, branches: Vec<Branch>, cx: &mut Context<Self>) {
@@ -12034,7 +12407,7 @@ fn blame_entry_for_rows(
 mod tests {
     use super::*;
     use crate::Project;
-    use fs::{FakeBlobReadGate, FakeFs, Fs};
+    use fs::{FakeBlobReadGate, FakeFs, Fs, RemoveOptions};
     use git::repository::{RepoPath, repo_path};
     use gpui::proptest::prelude::*;
     use gpui::{TestAppContext, UpdateGlobal};
@@ -12161,6 +12534,78 @@ mod tests {
             assert_eq!(map_blame(head, buffer_text, &[(1, 0..3)]), None);
             assert_eq!(map_blame(head, buffer_text, &[]), None);
         }
+    }
+
+    #[test]
+    fn test_merge_repository_changes() {
+        let path_change = |path: &str| gix::notify::PathChange {
+            path: path.into(),
+            kind: gix::notify::plumbing::EventKind::Any,
+            path_kind: gix::notify::plumbing::PathKind::Any,
+        };
+        let mut pending = Changes::default();
+        merge_repository_changes(
+            &mut pending,
+            Changes {
+                references: true,
+                index: true,
+                worktree: Some(Scope::Paths(vec![path_change("first.txt")])),
+                ..Changes::default()
+            },
+        );
+        merge_repository_changes(
+            &mut pending,
+            Changes {
+                configuration: true,
+                ignores: true,
+                worktree: Some(Scope::Paths(vec![path_change("second.txt")])),
+                ..Changes::default()
+            },
+        );
+        assert_eq!(
+            pending,
+            Changes {
+                references: true,
+                index: true,
+                configuration: true,
+                ignores: true,
+                worktree: Some(Scope::Paths(vec![
+                    path_change("first.txt"),
+                    path_change("second.txt"),
+                ])),
+                ..Changes::default()
+            }
+        );
+
+        merge_repository_changes(
+            &mut pending,
+            Changes {
+                attributes: true,
+                operations: true,
+                layout: true,
+                worktree: Some(Scope::All),
+                ..Changes::default()
+            },
+        );
+        let all_changes = Changes {
+            references: true,
+            index: true,
+            configuration: true,
+            ignores: true,
+            attributes: true,
+            operations: true,
+            layout: true,
+            worktree: Some(Scope::All),
+        };
+        assert_eq!(pending, all_changes);
+        merge_repository_changes(
+            &mut pending,
+            Changes {
+                worktree: Some(Scope::Paths(vec![path_change("later.txt")])),
+                ..Changes::default()
+            },
+        );
+        assert_eq!(pending, all_changes);
     }
 
     #[gpui::test]
@@ -12739,6 +13184,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_local_git_jobs_reopen_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have an active repository")
+        });
+
+        let open_backend = |repository: &Entity<Repository>, cx: &mut TestAppContext| {
+            repository.update(cx, |repository, _| {
+                repository.send_job("test open", None, |state, _| async move {
+                    match state {
+                        RepositoryState::Local(state) => state.backend,
+                        RepositoryState::Remote(_) => panic!("repository should be local"),
+                    }
+                })
+            })
+        };
+        let first = open_backend(&repository, cx).await.unwrap();
+        let second = open_backend(&repository, cx).await.unwrap();
+
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[gpui::test]
     async fn test_open_uncommitted_diff_skips_symlinks(cx: &mut TestAppContext) {
         use util::rel_path::rel_path;
 
@@ -12848,13 +13332,17 @@ mod tests {
         };
         let queued_loads = repository.update(cx, |repository, cx| {
             let loads = load_both(repository, cx);
-            // Cancels the worker. Running the executor then drops its queued job and its end of
-            // the job channel.
-            repository._worker_task = Task::ready(());
+            // Local jobs live in the repository queue even when the worker stops.
+            repository.pending_local_jobs.clear();
             loads
         });
         cx.run_until_parked();
-        let unsent_loads = repository.update(cx, load_both);
+        let unsent_loads = repository.update(cx, |repository, cx| {
+            let (sender, receiver) = mpsc::unbounded();
+            drop(receiver);
+            repository.remote_job_sender = Some(sender);
+            load_both(repository, cx)
+        });
         cx.run_until_parked();
         for (committed, staged) in [queued_loads, unsent_loads] {
             assert!(committed.now_or_never().expect("load hung").is_err());
@@ -12980,7 +13468,7 @@ mod tests {
         let (canceled_load, load) = repository.update(cx, |repository, cx| {
             let buffer_id = BufferId::new(1).unwrap();
             let canceled_load = repository.load_staged_text(buffer_id, repo_path("a.txt"), cx);
-            repository.respawn_local_worker(environment, fs, true, cx);
+            repository.reinitialize_local_state(environment, fs, true, cx);
             let load = repository.load_staged_text(buffer_id, repo_path("a.txt"), cx);
             (canceled_load, load)
         });
@@ -13107,6 +13595,154 @@ mod tests {
             1,
             "reloads that fail the same way again must not announce a new file list"
         );
+    }
+
+    #[gpui::test]
+    async fn test_compute_snapshot_uses_backend_working_directory_for_repo_paths(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/repo"),
+            json!({
+                ".git": {},
+                "gix": {
+                    "src": {
+                        "clone": {
+                            "fetch": {
+                                "mod.rs": "changed\n"
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new("/repo/.git"),
+            &[("gix/src/clone/fetch/mod.rs", "original\n".into())],
+        );
+
+        let backend = fs.open_repo(Path::new("/repo/.git"), None).unwrap();
+        let repository = cx.update(|cx| {
+            cx.new(|cx| {
+                let id = RepositoryId(0);
+                let stale_work_directory_abs_path = Arc::from(Path::new("/repo/gix"));
+                Repository {
+                    this: cx.weak_entity(),
+                    git_store: WeakEntity::new_invalid(),
+                    unshallow_state: UnshallowState::default(),
+                    object_read_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
+                    snapshot: RepositorySnapshot::empty(
+                        id,
+                        stale_work_directory_abs_path,
+                        Some(Arc::from(Path::new("/repo/gix/.git"))),
+                        Some(Arc::from(Path::new("/repo/gix/.git"))),
+                        Some(Arc::from(Path::new("/repo/gix/.git"))),
+                        PathStyle::local(),
+                    ),
+                    pending_ops: Default::default(),
+                    repository_state: Task::ready(Err("not initialized".into())).shared(),
+                    _worker_task: Task::ready(()),
+                    commit_message_buffer: None,
+                    askpass_delegates: Default::default(),
+                    paths_needing_status_update: Default::default(),
+                    changes_needing_update: Changes::default(),
+                    monitoring: false,
+                    _monitor_task: None,
+                    latest_askpass_id: 0,
+                    remote_job_sender: None,
+                    pending_local_jobs: VecDeque::new(),
+                    async_cx: cx.to_async(),
+                    job_id: 0,
+                    pending_diff_base_loads: Default::default(),
+                    active_jobs: Default::default(),
+                    job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
+                    initial_graph_data: Default::default(),
+                    commit_data: Default::default(),
+                    commit_data_handler: CommitDataHandlerState::Closed,
+                    auto_fetch: AutoFetchState::default(),
+                }
+            })
+        });
+
+        let changes = Changes {
+            references: true,
+            index: true,
+            configuration: true,
+            ignores: true,
+            attributes: true,
+            operations: true,
+            layout: true,
+            worktree: Some(Scope::All),
+        };
+        let snapshot = cx
+            .update(|cx| {
+                cx.spawn(async move |cx| {
+                    compute_snapshot(repository, backend.clone(), backend, changes, cx).await
+                })
+            })
+            .await;
+        let repo_path = repo_path("gix/src/clone/fetch/mod.rs");
+
+        assert_eq!(
+            snapshot.work_directory_abs_path.as_ref(),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            snapshot.repo_path_to_abs_path(&repo_path),
+            PathBuf::from("/repo/gix/src/clone/fetch/mod.rs")
+        );
+        assert!(
+            snapshot.status_for_path(&repo_path).is_some(),
+            "snapshot should keep status paths relative to the backend repository root"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_repository_removal_uses_worktree_entry_identity(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().cloned()
+        });
+        let Some(repository) = repository else {
+            panic!("expected repository after initial scan");
+        };
+        repository.update(cx, |repository, _| {
+            repository.snapshot.work_directory_abs_path = Path::new("/discovered-project").into();
+        });
+
+        if let Err(error) = fs
+            .remove_dir(Path::new("/project/.git"), RemoveOptions::default())
+            .await
+        {
+            panic!("failed to remove repository metadata: {error}");
+        }
+        cx.run_until_parked();
+
+        project.read_with(cx, |project, cx| {
+            let git_store = project.git_store().read(cx);
+            assert!(git_store.repositories.is_empty());
+            assert!(git_store.worktree_entries.is_empty());
+        });
     }
 
     #[gpui::test]
@@ -14246,24 +14882,6 @@ mod tests {
     }
 
     #[test]
-    fn test_git_xdg_config_path() {
-        let default_path = home_dir().join(".config").join("git").join("config");
-        assert_eq!(
-            [
-                Some(OsString::from(util::path!("/xdg"))),
-                Some(OsString::new()),
-                None,
-            ]
-            .map(git_xdg_config_path),
-            [
-                Path::new(util::path!("/xdg")).join("git").join("config"),
-                default_path.clone(),
-                default_path,
-            ],
-        );
-    }
-
-    #[test]
     fn coalesce_repo_paths_does_not_invent_missing_parents() {
         let coalesced = GitStore::coalesce_repo_paths(repo_paths(&[
             "submodule/a.txt",
@@ -14278,39 +14896,108 @@ mod tests {
     }
 }
 
-/// This snapshot computes the repository state on the foreground thread while
-/// running the git commands on the background thread. We update branch, head,
-/// remotes, and worktrees first so the UI can react sooner, then compute file
-/// state and emit those events immediately after.
+/// Publish metadata changes before scanning file state so the UI can react sooner.
 async fn compute_snapshot(
     this: Entity<Repository>,
     backend: Arc<dyn GitRepository>,
+    status_backend: Arc<dyn GitRepository>,
+    changes: gix::notify::Changes,
     cx: &mut AsyncApp,
 ) -> RepositorySnapshot {
     log::debug!("starting compute snapshot");
 
-    let (id, work_directory_abs_path, prev_snapshot) = this.update(cx, |this, _| {
-        this.paths_needing_status_update.clear();
+    let refresh_branches = changes.references || changes.configuration || changes.layout;
+    let refresh_head = changes.references || changes.layout;
+    let refresh_worktrees = changes.layout || changes.references;
+    let refresh_remotes = changes.configuration || changes.layout;
+    let refresh_statuses = changes.index
+        || changes.references
+        || changes.configuration
+        || changes.ignores
+        || changes.attributes
+        || changes.operations
+        || changes.layout
+        || changes.worktree.is_some();
+    let refresh_stash = changes.references || changes.layout;
+
+    let (id, previous_work_directory_abs_path, prev_snapshot) = this.update(cx, |this, _| {
+        if refresh_statuses {
+            this.paths_needing_status_update.clear();
+        }
         (
             this.id,
             this.work_directory_abs_path.clone(),
             this.snapshot.clone(),
         )
     });
+    let backend_work_directory_path = backend.working_directory_path();
+    if let Some(backend_work_directory_path) = &backend_work_directory_path
+        && backend_work_directory_path != previous_work_directory_abs_path.as_ref()
+    {
+        log::warn!(
+            "Git repository {id:?} corrected work directory from {previous_work_directory_abs_path:?} to {backend_work_directory_path:?}"
+        );
+    }
+    let work_directory_abs_path: Arc<Path> = backend_work_directory_path
+        .clone()
+        .unwrap_or_else(|| previous_work_directory_abs_path.to_path_buf())
+        .into();
+    let repository_dir_path = backend.path();
+    let dot_git_abs_path: Arc<Path> = backend_work_directory_path
+        .map(|_| work_directory_abs_path.join(".git"))
+        .unwrap_or_else(|| repository_dir_path.clone())
+        .into();
+    let repository_dir_abs_path: Arc<Path> = repository_dir_path.into();
+    let common_dir_abs_path: Arc<Path> = backend.main_repository_path().into();
 
     let branches_future = {
         let backend = backend.clone();
-        async move { backend.branches().await.log_err().unwrap_or_default() }
+        let branch_list = prev_snapshot.branch_list.clone();
+        let branch_list_error = prev_snapshot.branch_list_error.clone();
+        let remote_default_branch = prev_snapshot.remote_default_branch.clone();
+        async move {
+            if refresh_branches {
+                backend.branches().await.log_err().unwrap_or_default()
+            } else {
+                BranchesScanResult {
+                    branches: branch_list.to_vec(),
+                    error: branch_list_error,
+                    remote_default_branch,
+                }
+            }
+        }
     };
     let head_commit_future = {
         let backend = backend.clone();
-        async move { backend.show("HEAD".to_string()).await.ok() }
+        let head_commit = prev_snapshot.head_commit.clone();
+        async move {
+            if refresh_head {
+                backend.show("HEAD".to_string()).await.ok()
+            } else {
+                head_commit
+            }
+        }
     };
     let worktrees_future = {
         let backend = backend.clone();
-        async move { backend.worktrees().await.log_err().unwrap_or_default() }
+        let linked_worktrees = prev_snapshot.linked_worktrees.clone();
+        let work_directory_abs_path = work_directory_abs_path.clone();
+        async move {
+            if refresh_worktrees {
+                backend
+                    .worktrees()
+                    .await
+                    .log_err()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|worktree| worktree.path != *work_directory_abs_path)
+                    .collect::<Arc<[GitWorktree]>>()
+            } else {
+                linked_worktrees
+            }
+        }
     };
-    let (branches, head_commit, all_worktrees) =
+    let (branches, head_commit, linked_worktrees) =
         futures::future::join3(branches_future, head_commit_future, worktrees_future).await;
     log::debug!("fetched branches, head commit, worktrees");
 
@@ -14322,14 +15009,15 @@ async fn compute_snapshot(
     let branch = branches.iter().find(|branch| branch.is_head).cloned();
     let branch_list: Arc<[Branch]> = branches.into();
 
-    let linked_worktrees: Arc<[GitWorktree]> = all_worktrees
-        .into_iter()
-        .filter(|wt| wt.path != *work_directory_abs_path)
-        .collect();
-
-    let mut remote_urls = backend.remote_urls().await;
-    let remote_origin_url = remote_urls.remove("origin");
-    let remote_upstream_url = remote_urls.remove("upstream");
+    let (remote_origin_url, remote_upstream_url) = if refresh_remotes {
+        let mut remote_urls = backend.remote_urls().await;
+        (remote_urls.remove("origin"), remote_urls.remove("upstream"))
+    } else {
+        (
+            prev_snapshot.remote_origin_url.clone(),
+            prev_snapshot.remote_upstream_url.clone(),
+        )
+    };
 
     log::debug!("fetched remotes");
 
@@ -14343,6 +15031,9 @@ async fn compute_snapshot(
         this.snapshot = RepositorySnapshot {
             id,
             work_directory_abs_path,
+            dot_git_abs_path,
+            repository_dir_abs_path,
+            common_dir_abs_path,
             branch,
             branch_list: branch_list.clone(),
             branch_list_error,
@@ -14370,17 +15061,16 @@ async fn compute_snapshot(
         this.snapshot.clone()
     });
 
-    let statuses_future = {
-        let backend = backend.clone();
-        async move {
-            backend
-                .status(&[RepoPath::from_rel_path(
-                    &RelPath::new(".".as_ref(), PathStyle::local()).unwrap(),
-                )])
-                .await
-                .log_err()
-                .unwrap_or_default()
-        }
+    if !refresh_statuses {
+        return snapshot;
+    }
+
+    let statuses_future = async move {
+        status_backend
+            .status_with_changes(&[RepoPath::from_rel_path(RelPath::empty())], changes)
+            .await
+            .log_err()
+            .unwrap_or_default()
     };
     let diff_stats_future = {
         let snapshot = snapshot.clone();
@@ -14404,7 +15094,14 @@ async fn compute_snapshot(
     };
     let stash_entries_future = {
         let backend = backend.clone();
-        async move { backend.stash_entries().await.log_err().unwrap_or_default() }
+        let stash_entries = snapshot.stash_entries.clone();
+        async move {
+            if refresh_stash {
+                backend.stash_entries().await.log_err().unwrap_or_default()
+            } else {
+                stash_entries
+            }
+        }
     };
 
     let (statuses, diff_stats, stash_entries) =

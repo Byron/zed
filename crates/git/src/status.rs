@@ -1,8 +1,10 @@
 use crate::{Oid, repository::RepoPath};
 use anyhow::{Result, anyhow};
 use collections::HashMap;
+use gix::bstr::ByteSlice as _;
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::{str::FromStr, sync::Arc};
 use util::{ResultExt, rel_path::RelPath};
 
@@ -430,6 +432,115 @@ impl std::ops::Sub for GitSummary {
 #[derive(Clone, Debug)]
 pub struct GitStatus {
     pub entries: Arc<[(RepoPath, FileStatus)]>,
+}
+
+impl GitStatus {
+    pub(crate) fn from_gix_items(
+        items: &[gix::status::Item],
+        path_prefixes: &[RepoPath],
+    ) -> Result<Self> {
+        use gix::diff::index::Change as IndexChange;
+        use gix::dir::entry::{Kind, Status};
+        use gix::index::entry::Mode;
+        use gix::status::Item;
+        use gix::status::index_worktree::Item as WorktreeItem;
+        use gix::status::plumbing::index_as_worktree::{Change as WorktreeChange, EntryStatus};
+
+        let mut entries = BTreeMap::new();
+        for item in items {
+            let path = item.location().to_str_lossy();
+            let path = RelPath::from_unix_str(path.as_ref())?;
+            if !path_prefixes.is_empty()
+                && !path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+            {
+                continue;
+            }
+            let status = match item {
+                Item::TreeIndex(change) => {
+                    let status = match change {
+                        IndexChange::Addition { .. } => StatusCode::Added,
+                        IndexChange::Deletion { .. } => StatusCode::Deleted,
+                        IndexChange::Modification {
+                            previous_entry_mode,
+                            entry_mode,
+                            ..
+                        } => {
+                            let is_blob = |mode| matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE);
+                            if previous_entry_mode != entry_mode
+                                && !(is_blob(*previous_entry_mode) && is_blob(*entry_mode))
+                            {
+                                StatusCode::TypeChanged
+                            } else {
+                                StatusCode::Modified
+                            }
+                        }
+                        IndexChange::Rewrite { .. } => {
+                            anyhow::bail!("unexpected staged status rewrite")
+                        }
+                    };
+                    status.index()
+                }
+                Item::IndexWorktree(WorktreeItem::Modification { status, .. }) => match status {
+                    EntryStatus::Conflict { summary, .. } => {
+                        FileStatus::from_bytes(summary.as_str().as_bytes().try_into()?)?
+                    }
+                    EntryStatus::Change(WorktreeChange::Removed) => StatusCode::Deleted.worktree(),
+                    EntryStatus::Change(WorktreeChange::Type { .. }) => {
+                        StatusCode::TypeChanged.worktree()
+                    }
+                    EntryStatus::Change(_) => StatusCode::Modified.worktree(),
+                    EntryStatus::IntentToAdd => StatusCode::Added.worktree(),
+                    EntryStatus::NeedsUpdate(_) => continue,
+                },
+                Item::IndexWorktree(WorktreeItem::DirectoryContents { entry, .. }) => {
+                    if entry.status != Status::Untracked
+                        || matches!(entry.disk_kind, Some(Kind::Directory | Kind::Repository))
+                    {
+                        continue;
+                    }
+                    FileStatus::Untracked
+                }
+                Item::IndexWorktree(WorktreeItem::Rewrite { .. }) => {
+                    anyhow::bail!("unexpected worktree status rewrite")
+                }
+            };
+            entries
+                .entry(RepoPath::from_rel_path(path))
+                .and_modify(|existing| *existing = merge_status_sides(*existing, status))
+                .or_insert(status);
+        }
+        Ok(Self {
+            entries: entries.into_iter().collect(),
+        })
+    }
+}
+
+fn merge_status_sides(first: FileStatus, second: FileStatus) -> FileStatus {
+    match (first, second) {
+        (FileStatus::Unmerged(_), _) => first,
+        (_, FileStatus::Unmerged(_)) => second,
+        (FileStatus::Tracked(first), FileStatus::Tracked(second)) => {
+            let combine = |first, second| {
+                if first == StatusCode::Unmodified {
+                    second
+                } else {
+                    first
+                }
+            };
+            TrackedStatus {
+                index_status: combine(first.index_status, second.index_status),
+                worktree_status: combine(first.worktree_status, second.worktree_status),
+            }
+            .into()
+        }
+        (FileStatus::Tracked(tracked), FileStatus::Untracked)
+        | (FileStatus::Untracked, FileStatus::Tracked(tracked)) => TrackedStatus {
+            worktree_status: StatusCode::Added,
+            ..tracked
+        }
+        .into(),
+        _ => first,
+    }
 }
 
 impl FromStr for GitStatus {
