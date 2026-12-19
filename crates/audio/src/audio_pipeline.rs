@@ -9,10 +9,18 @@ use gpui::{App, AsyncApp, BorrowAppContext, Global, Task};
 
 pub(super) use cpal::Sample;
 
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source, mixer::Mixer, source::Buffered};
+use rodio::{
+    Decoder, DeviceSinkBuilder, MixerDeviceSink, Source,
+    mixer::Mixer,
+    source::{Buffered, Done},
+};
 use settings::Settings;
 use std::{
     io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use util::ResultExt;
@@ -57,6 +65,7 @@ pub struct Audio {
     output_error_task: Option<Task<()>>,
     output_close_deadline: Option<Instant>,
     output_close_task: Option<Task<()>>,
+    active_sounds: Arc<AtomicUsize>,
     pub echo_canceller: EchoCanceller,
     source_cache: HashMap<Sound, Buffered<Decoder<Cursor<Vec<u8>>>>>,
 }
@@ -96,16 +105,32 @@ impl Audio {
         let output_audio_device = AudioSettings::get_global(cx).output_audio_device.clone();
         cx.update_default_global(|this: &mut Self, cx| {
             let source = this.sound_source(sound, cx).log_err()?;
-            let duration = source.total_duration().unwrap_or(FALLBACK_SOUND_DURATION);
             let output_mixer = this
                 .ensure_output_exists(output_audio_device, cx)
                 .context("Could not get output mixer")
-                .log_err()?;
+                .log_err()?
+                .clone();
 
-            output_mixer.add(source);
-            this.schedule_output_close(duration, cx);
+            this.play_source(source, &output_mixer, cx);
             Some(())
         });
+    }
+
+    fn play_source(
+        &mut self,
+        source: impl Source + Send + 'static,
+        output_mixer: &Mixer,
+        cx: &mut App,
+    ) {
+        let duration = source.total_duration().unwrap_or(FALLBACK_SOUND_DURATION);
+        let active_sounds = self.active_sounds.clone();
+        active_sounds.fetch_add(1, Ordering::Relaxed);
+        // Finite spans can end without polling `Done` for its final `None`.
+        let source = source.constant_params(CHANNEL_COUNT, SAMPLE_RATE);
+        output_mixer.add(Done::new(source, move |_| {
+            active_sounds.fetch_sub(1, Ordering::Relaxed);
+        }));
+        self.schedule_output_close(duration, cx);
     }
 
     fn schedule_output_close(&mut self, sound_duration: Duration, cx: &mut App) {
@@ -119,8 +144,23 @@ impl Audio {
         }
 
         self.output_close_deadline = Some(deadline);
+        let active_sounds = self.active_sounds.clone();
         self.output_close_task = Some(cx.spawn(async move |cx| {
-            cx.background_executor().timer(delay).await;
+            let executor = cx.background_executor();
+            loop {
+                let remaining = deadline.saturating_duration_since(executor.now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let idle = active_sounds.load(Ordering::Relaxed) == 0;
+                // The output device can still have samples buffered after the last source ends.
+                executor
+                    .timer(remaining.min(Duration::from_millis(100)))
+                    .await;
+                if idle && active_sounds.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+            }
             cx.update(Audio::end_call);
         }));
     }
@@ -131,6 +171,7 @@ impl Audio {
             audio.output_close_deadline.take();
             audio.output_error_task.take();
             audio.output.take();
+            audio.active_sounds = Arc::default();
         });
     }
 
@@ -323,6 +364,7 @@ fn output_error_handler(cx: &mut App) -> (impl FnMut(Error) + Send + 'static + u
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use std::time::{Duration, Instant};
 
     #[gpui::test]
     fn test_output_error_handler(cx: &mut TestAppContext) {
@@ -380,6 +422,7 @@ mod tests {
         let sound_duration = Duration::from_secs(1);
         cx.update(|cx| {
             cx.update_default_global(|audio: &mut Audio, cx| {
+                audio.active_sounds.store(1, Ordering::Relaxed);
                 audio.schedule_output_close(sound_duration, cx);
             });
         });
@@ -408,6 +451,7 @@ mod tests {
 
         cx.update(|cx| {
             cx.update_default_global(|audio: &mut Audio, cx| {
+                audio.active_sounds.store(1, Ordering::Relaxed);
                 audio.schedule_output_close(long_sound, cx);
             });
         });
@@ -449,6 +493,7 @@ mod tests {
         let sound_duration = Duration::from_secs(1);
         cx.update(|cx| {
             cx.update_default_global(|audio: &mut Audio, cx| {
+                audio.active_sounds.store(1, Ordering::Relaxed);
                 audio.schedule_output_close(sound_duration, cx);
             });
         });
@@ -474,5 +519,111 @@ mod tests {
             audio.output_error_task = Some(task);
         });
         callback
+    }
+
+    fn play_test_sound(output_mixer: &Mixer, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.update_default_global(|audio: &mut Audio, cx| {
+                audio.play_source(
+                    rodio::static_buffer::StaticSamplesBuffer::new(
+                        rodio::nz!(1),
+                        rodio::nz!(1000),
+                        &[0.25; 1000],
+                    ),
+                    output_mixer,
+                    cx,
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_cleanup_waits_for_overlapping_sounds(cx: &mut TestAppContext) {
+        let (output_mixer, mut output) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(1000));
+        play_test_sound(&output_mixer, cx);
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| assert!(audio.output_close_task.is_some()));
+
+        assert_eq!(output.by_ref().take(500).count(), 500);
+        play_test_sound(&output_mixer, cx);
+        assert_eq!(output.by_ref().take(600).count(), 600);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| {
+            assert_eq!(audio.active_sounds.load(Ordering::Relaxed), 1);
+            assert!(audio.output_close_task.is_some());
+        });
+
+        output.count();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| assert!(audio.output_close_task.is_none()));
+    }
+
+    #[gpui::test]
+    fn test_ending_call_does_not_stop_new_sound(cx: &mut TestAppContext) {
+        let (old_mixer, old_output) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(1000));
+        play_test_sound(&old_mixer, cx);
+        cx.run_until_parked();
+        cx.update(Audio::end_call);
+
+        let (new_mixer, new_output) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(1000));
+        play_test_sound(&new_mixer, cx);
+        old_output.count();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| {
+            assert_eq!(audio.active_sounds.load(Ordering::Relaxed), 1);
+            assert!(audio.output_close_task.is_some());
+        });
+
+        new_output.count();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| assert!(audio.output_close_task.is_none()));
+    }
+
+    #[gpui::test]
+    fn test_cleanup_after_buffered_notification(cx: &mut TestAppContext) {
+        let (output_mixer, output) = rodio::mixer::mixer(CHANNEL_COUNT, SAMPLE_RATE);
+        cx.update(|cx| {
+            let source = Decoder::new(Cursor::new(
+                include_bytes!("../../../assets/sounds/agent_done.wav").to_vec(),
+            ))
+            .expect("valid notification sound")
+            .buffered();
+            cx.update_default_global(|audio: &mut Audio, cx| {
+                audio.play_source(source, &output_mixer, cx);
+            });
+        });
+        output.count();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.read_global::<Audio, _>(|audio, _| assert!(audio.output_close_task.is_none()));
+    }
+
+    #[gpui::test]
+    #[ignore = "requires an audio output device"]
+    fn test_notification_releases_output(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            let source = Decoder::new(Cursor::new(
+                include_bytes!("../../../assets/sounds/mute.wav").to_vec(),
+            ))
+            .expect("valid notification sound")
+            .buffered();
+            cx.default_global::<Audio>()
+                .source_cache
+                .insert(Sound::Mute, source);
+            Audio::play_sound(Sound::Mute, cx);
+            assert!(cx.global::<Audio>().output.is_some());
+        });
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            // The device consumes audio outside GPUI's deterministic scheduler.
+            std::thread::sleep(Duration::from_millis(10));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+
+        cx.read_global::<Audio, _>(|audio, _| assert!(audio.output.is_none()));
     }
 }
