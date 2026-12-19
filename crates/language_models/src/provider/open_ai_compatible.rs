@@ -99,6 +99,8 @@ impl OpenAiCompatibleLanguageModelProvider {
             prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
             supports_streaming_tools: true,
             supports_thinking: default_thinking_reasoning_effort(model).is_some(),
+            supports_disabling_thinking: supports_none_reasoning_effort(model)
+                || default_thinking_reasoning_effort(model).is_none(),
             supported_effort_levels: supported_thinking_effort_levels(model).into(),
             supports_split_token_display: true,
             max_output_tokens: model.max_output_tokens,
@@ -382,13 +384,53 @@ fn default_thinking_reasoning_effort(model: &AvailableModel) -> Option<open_ai::
         .filter(|effort| *effort != open_ai::ReasoningEffort::None)
 }
 
+fn model_id_without_snapshot_date(model_id: &str) -> &str {
+    let mut parts = model_id.rsplitn(4, '-');
+    for width in [2, 2, 4] {
+        if !parts.next().is_some_and(|part| {
+            part.len() == width && part.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            return model_id;
+        }
+    }
+    parts.next().unwrap_or(model_id)
+}
+
+fn model_reasoning_efforts(model_id: &str) -> Option<&'static [open_ai::ReasoningEffort]> {
+    use open_ai::ReasoningEffort;
+
+    let model_id = model_id.strip_prefix("openai/").unwrap_or(model_id);
+    let model_id = model_id_without_snapshot_date(model_id);
+    if let Ok(model) = open_ai::Model::from_id(model_id) {
+        return Some(model.supported_reasoning_efforts());
+    }
+
+    // Compaction disables thinking. Only send "none" to a GPT model when
+    // the catalog explicitly supports it, even for newly released snapshots.
+    if !model_id
+        .strip_prefix("gpt-")?
+        .starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(&[
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+        ReasoningEffort::Max,
+    ])
+}
+
 fn supported_thinking_effort_levels(model: &AvailableModel) -> Vec<LanguageModelEffortLevel> {
     let Some(default_effort) = default_thinking_reasoning_effort(model) else {
         return Vec::new();
     };
+    let supported_efforts = model_reasoning_efforts(&model.name);
 
     open_ai::ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
         .into_iter()
+        .filter(|effort| supported_efforts.is_none_or(|efforts| efforts.contains(effort)))
         .map(|effort| LanguageModelEffortLevel {
             name: effort.label().into(),
             value: effort.value().into(),
@@ -420,23 +462,19 @@ fn chat_completion_max_tokens_parameter(
 
 fn supports_none_reasoning_effort(model: &AvailableModel) -> bool {
     model.reasoning_effort.is_some()
+        && model_reasoning_efforts(&model.name)
+            .is_none_or(|efforts| efforts.contains(&open_ai::ReasoningEffort::None))
 }
 
 fn chat_completion_reasoning_effort(
     request: &LanguageModelRequest,
     model: &AvailableModel,
 ) -> Option<open_ai::ReasoningEffort> {
-    if model.reasoning_effort == Some(open_ai::ReasoningEffort::None) {
-        return Some(open_ai::ReasoningEffort::None);
-    }
-
-    if request.thinking_allowed {
+    if request.thinking_allowed && model.reasoning_effort != Some(open_ai::ReasoningEffort::None) {
         selected_thinking_reasoning_effort(request)
             .or_else(|| default_thinking_reasoning_effort(model))
-    } else if supports_none_reasoning_effort(model) {
-        Some(open_ai::ReasoningEffort::None)
     } else {
-        None
+        supports_none_reasoning_effort(model).then_some(open_ai::ReasoningEffort::None)
     }
 }
 
@@ -697,6 +735,87 @@ mod tests {
             open_ai::ReasoningEffort::None
         ))));
         assert!(!supports_none_reasoning_effort(&available_model(None)));
+        for name in [
+            "gpt-5.6-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-terra-2026-10-01",
+            "openai/gpt-6-sol",
+            "gpt-oss-120b",
+            "my-gpt-6-deployment",
+        ] {
+            let mut model = available_model(Some(open_ai::ReasoningEffort::Medium));
+            model.name = name.to_owned();
+            assert!(supports_none_reasoning_effort(&model), "{name}");
+        }
+    }
+
+    #[test]
+    fn reasoning_only_models_do_not_send_none_for_compaction() -> Result<()> {
+        for name in [
+            "gpt-6.1-sol",
+            "gpt-6.1-sol-2026-09-30",
+            "gpt-6-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-2026-11-17",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra-2026-11-19",
+            "gpt-6.3-astra-2026-12-11",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol-preview",
+            "gpt-6.2-astra-2026-11",
+            "gpt-7",
+            "openai/gpt-10.4-future-2030-01-01",
+        ] {
+            let mut model = available_model(Some(open_ai::ReasoningEffort::Medium));
+            model.name = name.to_owned();
+            let request = LanguageModelRequest {
+                thinking_allowed: false,
+                thinking_effort: Some("high".to_owned()),
+                ..Default::default()
+            };
+
+            assert!(!supports_none_reasoning_effort(&model), "{name}");
+            let chat = into_open_ai(
+                request.clone(),
+                &model.name,
+                model.capabilities.parallel_tool_calls,
+                model.capabilities.prompt_cache_key,
+                model.max_output_tokens,
+                chat_completion_max_tokens_parameter(&model),
+                chat_completion_reasoning_effort(&request, &model),
+                model.capabilities.interleaved_reasoning,
+            )?;
+            assert!(
+                serde_json::to_value(chat)?
+                    .get("reasoning_effort")
+                    .is_none(),
+                "{name}"
+            );
+            let response = into_open_ai_response(
+                request.clone(),
+                &model.name,
+                model.capabilities.parallel_tool_calls,
+                model.capabilities.prompt_cache_key,
+                model.max_output_tokens,
+                default_thinking_reasoning_effort(&model),
+                supports_none_reasoning_effort(&model),
+                &LanguageModelProviderId::new("Azure"),
+            )?;
+            let serialized = serde_json::to_value(response)?;
+            assert!(serialized.get("reasoning").is_none(), "{name}");
+            assert_eq!(
+                supported_thinking_effort_levels(&model)
+                    .iter()
+                    .map(|effort| effort.value.as_ref())
+                    .collect::<Vec<_>>(),
+                ["low", "medium", "high", "xhigh", "max"]
+            );
+
+            model.reasoning_effort = Some(open_ai::ReasoningEffort::None);
+            assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
+        }
+        Ok(())
     }
 
     #[test]
