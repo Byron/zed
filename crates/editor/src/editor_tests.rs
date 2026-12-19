@@ -2133,8 +2133,9 @@ fn test_fold_at_level(cx: &mut TestAppContext) {
 
     _ = editor.update(cx, |editor, window, cx| {
         editor.fold_at_level(&FoldAtLevel(2), window, cx);
+        let level_two_text = editor.display_text(cx);
         assert_eq!(
-            editor.display_text(cx),
+            level_two_text,
             "
                 class Foo:
                     # Hello!
@@ -2170,8 +2171,13 @@ fn test_fold_at_level(cx: &mut TestAppContext) {
             .unindent(),
         );
 
-        editor.unfold_all(&UnfoldAll, window, cx);
+        editor.fold_at_level(&FoldAtLevel(2), window, cx);
+        assert_eq!(editor.display_text(cx), level_two_text);
+
         editor.fold_at_level(&FoldAtLevel(0), window, cx);
+        assert_eq!(editor.display_text(cx), level_two_text);
+
+        editor.unfold_all(&UnfoldAll, window, cx);
         assert_eq!(
             editor.display_text(cx),
             "
@@ -2301,7 +2307,6 @@ fn test_fold_at_level_chain_fold(cx: &mut TestAppContext) {
                 .unindent(),
             );
 
-            editor.unfold_all(&UnfoldAll, window, cx);
             editor.fold_at_level(&FoldAtLevel(2), window, cx);
             assert_eq!(
                 editor.display_text(cx),

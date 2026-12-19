@@ -801,11 +801,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.buffer.read(cx).is_singleton() {
+        let fold_at_level = fold_at.0;
+        if fold_at_level == 0 || !self.buffer.read(cx).is_singleton() {
             return;
         }
 
-        let fold_at_level = fold_at.0;
+        // Existing folds can hide the indentation-based ranges needed to find nested blocks.
+        self.unfold_all(&actions::UnfoldAll, window, cx);
+
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let mut to_fold = Vec::new();
         let mut stack = vec![(0, snapshot.max_row().0, 1)];
