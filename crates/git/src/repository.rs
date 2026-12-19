@@ -12,6 +12,7 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::io::BufWriter;
 use futures::{AsyncWriteExt, FutureExt as _, select_biased};
+use gix::bstr::ByteSlice;
 use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, SharedString, Task};
 use parking_lot::Mutex;
 use rope::Rope;
@@ -28,10 +29,10 @@ use std::sync::atomic::AtomicBool;
 
 use std::process::{ExitStatus, Output};
 use std::str::FromStr;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use thiserror::Error;
 use util::command::{Stdio, new_command};
@@ -356,6 +357,28 @@ impl Worktree {
     }
 }
 
+fn worktree_from_gix_repository(
+    repository: &gix::Repository,
+    path: PathBuf,
+    is_main: bool,
+) -> Result<Option<Worktree>> {
+    let head = repository.head().context("reading worktree HEAD")?;
+    let Some(sha) = head.id() else {
+        return Ok(None);
+    };
+    let ref_name = head
+        .referent_name()
+        .map(|name| name.as_bstr().to_str_lossy().into_owned().into());
+
+    Ok(Some(Worktree {
+        path,
+        ref_name,
+        sha: sha.to_string().into(),
+        is_main,
+        is_bare: repository.is_bare(),
+    }))
+}
+
 pub fn parse_worktrees_from_str<T: AsRef<str>>(
     raw_worktrees: T,
     main_worktree_path: Option<&Path>,
@@ -402,25 +425,6 @@ pub fn parse_worktrees_from_str<T: AsRef<str>>(
     }
 
     worktrees
-}
-
-fn main_worktree_index(raw_worktrees: &str, worktrees: &[Worktree]) -> Option<usize> {
-    let normalized = raw_worktrees.replace("\r\n", "\n");
-    let main_entry = normalized.split("\n\n").next()?;
-    let mut main_worktree_path = None;
-    for line in main_entry.lines() {
-        let line = line.trim();
-        if line == "bare" {
-            return None;
-        }
-        if let Some(path) = line.strip_prefix("worktree ") {
-            main_worktree_path = Some(Path::new(path));
-        }
-    }
-    let main_worktree_path = main_worktree_path?;
-    worktrees
-        .iter()
-        .position(|worktree| worktree.path == main_worktree_path)
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -799,7 +803,56 @@ pub enum GitAccess {
     No,
 }
 
+pub struct GitRepositoryMonitor {
+    notifications: gix::notify::RepositoryMonitor,
+    status: Option<Arc<Mutex<gix::status::WorktreeStatusHandle>>>,
+}
+
+impl GitRepositoryMonitor {
+    pub fn update_subscriptions(
+        &mut self,
+        additional_paths: &[gix::notify::InvalidationPath],
+    ) -> Result<()> {
+        let repository =
+            RealGitRepository::open_gix_repository(&self.notifications.layout().git_dir)?
+                .to_thread_local();
+        let paths = RealGitRepository::monitor_dependencies(&repository, additional_paths)?;
+        let options = self.notifications.options();
+        if paths != options.additional_paths {
+            self.notifications
+                .update_subscriptions(options.worktree_filter.clone(), paths)?;
+        }
+        Ok(())
+    }
+
+    pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        let status = self.status.as_ref().map(|status| status.lock());
+        self.notifications
+            .next_timeout_with_status(now, status.as_deref())
+    }
+
+    fn service(
+        &mut self,
+        open: impl FnMut() -> gix::Result<gix::Repository>,
+    ) -> gix::notify::Outcome {
+        let mut status = self.status.as_ref().map(|status| status.lock());
+        self.notifications
+            .service_with_status(Instant::now(), open, status.as_deref_mut())
+    }
+}
+
 pub trait GitRepository: Send + Sync {
+    fn monitor(
+        &self,
+        _additional_paths: &[gix::notify::InvalidationPath],
+    ) -> Result<Option<GitRepositoryMonitor>> {
+        Ok(None)
+    }
+
+    fn service_monitor(&self, monitor: &mut GitRepositoryMonitor) -> gix::notify::Outcome {
+        monitor.service(|| gix::open(self.path()))
+    }
+
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.
@@ -860,6 +913,14 @@ pub trait GitRepository: Send + Sync {
     fn merge_message(&self) -> BoxFuture<'_, Option<String>>;
 
     fn status(&self, path_prefixes: &[RepoPath]) -> Task<Result<GitStatus>>;
+
+    fn status_with_changes(
+        &self,
+        path_prefixes: &[RepoPath],
+        _changes: gix::notify::Changes,
+    ) -> Task<Result<GitStatus>> {
+        self.status(path_prefixes)
+    }
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>>;
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>>;
@@ -964,6 +1025,8 @@ pub trait GitRepository: Send + Sync {
     fn path(&self) -> PathBuf;
 
     fn main_repository_path(&self) -> PathBuf;
+
+    fn working_directory_path(&self) -> Option<PathBuf>;
 
     /// Updates the index to match the worktree at the given paths.
     ///
@@ -1179,9 +1242,12 @@ pub struct RealGitRepository {
     pub common_dir: PathBuf,
     /// `None` only for bare repositories, which do not have a working directory.
     pub working_directory: Option<PathBuf>,
+    pub repository: gix::ThreadSafeRepository,
     pub system_git_binary_path: Option<PathBuf>,
     pub any_git_binary_path: PathBuf,
     any_git_binary_help_output: Arc<Mutex<Option<SharedString>>>,
+    watch_pool: Option<gix::notify::plumbing::WatchPool>,
+    status_monitor: Mutex<Weak<Mutex<gix::status::WorktreeStatusHandle>>>,
     executor: BackgroundExecutor,
     is_trusted: Arc<AtomicBool>,
 }
@@ -1215,6 +1281,25 @@ impl RefEdit {
 }
 
 impl RealGitRepository {
+    fn open_gix_repository(path: &Path) -> Result<gix::ThreadSafeRepository> {
+        match gix::ThreadSafeRepository::open_opts(path, Self::gix_open_options()) {
+            Ok(repository) => Ok(repository),
+            Err(open_error) if path.is_dir() => {
+                gix::ThreadSafeRepository::discover_opts(
+                    path,
+                    gix::discover::upwards::Options::default(),
+                    |_, _| Self::gix_open_options(),
+                )
+                .with_context(|| {
+                    format!(
+                        "discovering gitoxide repository from {path:?} after direct open failed: {open_error}"
+                    )
+                })
+            }
+            Err(open_error) => Err(open_error).context("creating gitoxide repository"),
+        }
+    }
+
     pub fn new(
         dotgit_path: &Path,
         bundled_git_binary_path: Option<PathBuf>,
@@ -1225,64 +1310,124 @@ impl RealGitRepository {
             .clone()
             .or(bundled_git_binary_path)
             .context("no git binary found in PATH")?;
-        log::info!(
+        log::debug!(
             "opening git repository at {dotgit_path:?} using git binary {any_git_binary_path:?}"
         );
-        let dotgit_parent = dotgit_path.parent().context(".git has no parent")?;
-        let has_working_directory =
-            dotgit_path.is_file() || dotgit_path.file_name() == Some(OsStr::new(".git"));
-        let working_directory = if has_working_directory {
-            Some(normalize_git_metadata_path(dotgit_parent.to_path_buf())?)
-        } else {
-            None
-        };
-
-        let git_dir = if dotgit_path.is_file() {
-            let content =
-                std::fs::read_to_string(dotgit_path).context("reading .git worktree file")?;
-            let path_str = content
-                .strip_prefix("gitdir: ")
-                .context("expected .git file to start with 'gitdir: '")?
-                .trim();
-            let resolved = PathBuf::from(path_str);
-            let resolved = if resolved.is_absolute() {
-                resolved
-            } else {
-                dotgit_parent.join(resolved)
-            };
-            normalize_git_metadata_path(resolved)?
-        } else {
-            normalize_git_metadata_path(dotgit_path.to_path_buf())?
-        };
-
-        let common_dir = {
-            let commondir_file = git_dir.join("commondir");
-            if commondir_file.is_file() {
-                let content =
-                    std::fs::read_to_string(&commondir_file).context("reading commondir file")?;
-                let path_str = content.trim();
-                let resolved = PathBuf::from(path_str);
-                let resolved = if resolved.is_absolute() {
-                    resolved
-                } else {
-                    git_dir.join(resolved)
-                };
-                normalize_git_metadata_path(resolved)?
-            } else {
-                git_dir.clone()
-            }
-        };
+        let repository = Self::open_gix_repository(dotgit_path)?;
+        let git_dir = normalize_git_metadata_path(repository.git_dir().to_path_buf())?;
+        let working_directory = repository
+            .work_dir()
+            .map(|path| normalize_git_metadata_path(path.to_path_buf()))
+            .transpose()?;
+        let common_dir =
+            normalize_git_metadata_path(repository.to_thread_local().common_dir().to_path_buf())?;
 
         Ok(Self {
             git_dir,
             common_dir,
             working_directory,
+            repository,
             system_git_binary_path,
             any_git_binary_path,
             executor,
             any_git_binary_help_output: Arc::new(Mutex::new(None)),
+            watch_pool: None,
+            status_monitor: Mutex::default(),
             is_trusted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn monitor_dependencies(
+        repository: &gix::Repository,
+        additional_paths: &[gix::notify::InvalidationPath],
+    ) -> Result<Vec<gix::notify::InvalidationPath>> {
+        let mut paths = repository
+            .notification_dependencies()?
+            .into_iter()
+            .filter(|dependency| dependency.kind != gix::notify::DependencyKind::Ignore)
+            .map(gix::notify::InvalidationPath::from)
+            .collect::<Vec<_>>();
+        // Dropping a non-top stash changes only its reflog, which Gitoxide does not watch by default.
+        paths.push(gix::notify::InvalidationPath {
+            path: repository.common_dir().join("logs/refs/stash"),
+            changes: gix::notify::Changes {
+                references: true,
+                ..Default::default()
+            },
+        });
+        paths.extend_from_slice(additional_paths);
+        Ok(paths)
+    }
+
+    pub fn with_watch_pool(mut self, watch_pool: gix::notify::plumbing::WatchPool) -> Self {
+        self.watch_pool = Some(watch_pool);
+        self
+    }
+
+    fn gix_open_options() -> gix::open::Options {
+        let mut options = if cfg!(debug_assertions) {
+            gix::open::Options::isolated()
+        } else {
+            gix::open::Options::default()
+        };
+        options.permissions.config.includes = true;
+        options
+    }
+
+    fn gix_status_options() -> gix::status::monitor::Options {
+        gix::status::monitor::Options {
+            untracked_files: gix::status::UntrackedFiles::Files,
+            tree_index_track_renames: gix::status::tree_index::TrackRenames::Disabled,
+            ..Default::default()
+        }
+    }
+
+    fn gitoxide_status(
+        git_dir: &Path,
+        monitor: Option<&Mutex<gix::status::WorktreeStatusHandle>>,
+        path_prefixes: &[RepoPath],
+        changes: &gix::notify::Changes,
+    ) -> Result<Option<GitStatus>> {
+        let repository = gix::open_opts(git_dir, Self::gix_open_options())?;
+        if repository.git_dir_trust() != gix::sec::Trust::Full {
+            // Git's safe.directory configuration decides access to repositories owned by someone else.
+            return Ok(None);
+        }
+        if let Some(monitor) = monitor {
+            let snapshot = {
+                let mut monitor = monitor.lock();
+                if monitor.is_closed() {
+                    None
+                } else {
+                    monitor.invalidate_changes(changes);
+                    Some(monitor.refresh(&repository, || false)?.snapshot().clone())
+                }
+            };
+            if let Some(snapshot) = snapshot {
+                if let Some(error) = snapshot.entry_errors().next() {
+                    anyhow::bail!("incomplete Gitoxide status: {error:#}");
+                }
+                return GitStatus::from_gix_items(snapshot.iter().flatten(), path_prefixes)
+                    .map(Some);
+            }
+        }
+
+        let options = Self::gix_status_options();
+        let patterns = if path_prefixes.iter().any(|path| path.is_empty()) {
+            Vec::new()
+        } else {
+            path_prefixes
+                .iter()
+                .map(|path| format!(":(top,literal){}", path.as_unix_str()).into())
+                .collect()
+        };
+        let items = repository
+            .status(gix::progress::Discard, None)?
+            .untracked_files(options.untracked_files)
+            .tree_index_track_renames(options.tree_index_track_renames)
+            .index_worktree_rewrites(None)
+            .into_vec(patterns)?;
+        GitStatus::from_gix_items(&items, path_prefixes).map(Some)
     }
 
     fn working_directory(&self) -> Result<PathBuf> {
@@ -1397,26 +1542,72 @@ pub async fn get_git_committer(cx: &AsyncApp) -> GitCommitter {
     .await
 }
 
-fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
-    let mut urls = HashMap::default();
-    for line in stdout.lines() {
-        if let Some((line, suffix)) = line.rsplit_once(" (fetch)")
-            && (suffix.is_empty() || suffix.starts_with(" [") && suffix.ends_with(']'))
-            && let Some((name, url)) = line.split_once(char::is_whitespace)
-        {
-            urls.insert(name.to_string(), url.trim_start().to_string());
-        }
-    }
-    urls
-}
-
 impl GitRepository for RealGitRepository {
+    fn monitor(
+        &self,
+        additional_paths: &[gix::notify::InvalidationPath],
+    ) -> Result<Option<GitRepositoryMonitor>> {
+        let repository = Self::open_gix_repository(&self.git_dir)?.to_thread_local();
+        let monitor = repository.monitor(gix::notify::Options {
+            watch_pool: self.watch_pool.clone(),
+            worktree_coverage: Some(gix::notify::WorktreeCoverage::ExcludeIgnoredFiles),
+            additional_paths: Self::monitor_dependencies(&repository, additional_paths)?,
+            ..Default::default()
+        })?;
+        let status = if self.working_directory.is_some()
+            && repository.git_dir_trust() == gix::sec::Trust::Full
+        {
+            monitor
+                .worktree_status(&repository, Self::gix_status_options())
+                .context("subscribing to worktree status")
+                .log_err()
+                .map(|status| Arc::new(Mutex::new(status)))
+        } else {
+            None
+        };
+        Ok(Some(GitRepositoryMonitor {
+            notifications: monitor,
+            status,
+        }))
+    }
+
+    fn service_monitor(&self, monitor: &mut GitRepositoryMonitor) -> gix::notify::Outcome {
+        let open = || {
+            gix::open_opts(
+                self.working_directory.as_deref().unwrap_or(&self.git_dir),
+                Self::gix_open_options(),
+            )
+        };
+        let outcome = monitor.service(open);
+        if matches!(outcome.primary, Some(gix::notify::PrimaryChange::Restored))
+            && let Some(repo) = open().log_err()
+            && repo.git_dir_trust() == gix::sec::Trust::Full
+            && self.working_directory.is_some()
+        {
+            monitor.status = monitor
+                .notifications
+                .worktree_status(&repo, Self::gix_status_options())
+                .log_err()
+                .map(|status| Arc::new(Mutex::new(status)));
+        }
+        *self.status_monitor.lock() = monitor
+            .status
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        outcome
+    }
+
     fn path(&self) -> PathBuf {
         self.git_dir.clone()
     }
 
     fn main_repository_path(&self) -> PathBuf {
         self.common_dir.clone()
+    }
+
+    fn working_directory_path(&self) -> Option<PathBuf> {
+        self.working_directory.clone()
     }
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>> {
@@ -1636,22 +1827,69 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
-    fn load_blob_content(&self, oid: Oid) -> BoxFuture<'_, Result<Vec<u8>>> {
-        let git_binary = self.git_binary();
-        let oid_str = oid.to_string();
+    fn load_index_text(&self, path: RepoPath) -> BoxFuture<'_, Option<Vec<u8>>> {
+        let repo = self.repository.clone();
         self.executor
             .spawn(async move {
-                let mut command = git_binary.build_command(&["cat-file", "blob", &oid_str]);
-                let output = command.output().await?;
-                anyhow::ensure!(
-                    output.status.success(),
-                    GitBinaryCommandError {
-                        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                        status: output.status,
+                fn logic(repo: gix::Repository, path: &RepoPath) -> Result<Option<Vec<u8>>> {
+                    if path.is_empty() {
+                        bail!("empty path has no index text");
                     }
-                );
-                Ok(output.stdout)
+                    let index = repo.index()?;
+                    let path = path.as_unix_str().as_bytes().as_bstr();
+                    let Some(entry) =
+                        index.entry_by_path_and_stage(path, gix::index::entry::Stage::Unconflicted)
+                    else {
+                        return Ok(None);
+                    };
+                    if entry.mode == gix::index::entry::Mode::SYMLINK {
+                        return Ok(None);
+                    }
+
+                    Ok(Some(repo.find_blob(entry.id)?.data.clone()))
+                }
+
+                logic(repo.to_thread_local(), &path)
+                    .context("loading index text")
+                    .log_err()
+                    .flatten()
+            })
+            .boxed()
+    }
+
+    fn load_committed_text(&self, path: RepoPath) -> BoxFuture<'_, Option<Vec<u8>>> {
+        let repo = self.repository.clone();
+        self.executor
+            .spawn(async move {
+                fn logic(repo: gix::Repository, path: &RepoPath) -> Result<Option<Vec<u8>>> {
+                    if path.is_empty() {
+                        return Err(anyhow!("empty path has no committed text"));
+                    }
+                    let tree = repo.head()?.peel_to_commit()?.tree()?;
+                    let Some(entry) = tree.lookup_entry_by_path(path.as_std_path())? else {
+                        return Ok(None);
+                    };
+                    if entry.mode().is_link() {
+                        return Ok(None);
+                    }
+                    Ok(Some(repo.find_blob(entry.object_id())?.data.clone()))
+                }
+
+                logic(repo.to_thread_local(), &path)
+                    .context("loading committed text")
+                    .log_err()
+                    .flatten()
+            })
+            .boxed()
+    }
+
+    fn load_blob_content(&self, oid: Oid) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let repo = self.repository.clone();
+        self.executor
+            .spawn(async move {
+                let repo = repo.to_thread_local();
+                let oid = gix::ObjectId::try_from(oid.as_bytes())?;
+                Ok(repo.find_blob(oid)?.data.clone())
             })
             .boxed()
     }
@@ -1778,14 +2016,31 @@ impl GitRepository for RealGitRepository {
     }
 
     fn remote_urls(&self) -> BoxFuture<'_, HashMap<String, String>> {
-        let git = self.git_binary();
+        let repository_root = self
+            .working_directory
+            .clone()
+            .unwrap_or(self.git_dir.clone());
         self.executor
             .spawn(async move {
-                if let Ok(stdout) = git.run(&["remote", "-v"]).await {
-                    parse_remote_urls(&stdout)
-                } else {
-                    HashMap::default()
+                fn logic(repository_root: PathBuf) -> Result<HashMap<String, String>> {
+                    let repo =
+                        gix::open_opts(repository_root, RealGitRepository::gix_open_options())
+                            .context("opening gitoxide repository")?;
+                    let mut urls = HashMap::default();
+                    for name in repo.remote_names() {
+                        if let Ok(remote) = repo.find_remote(name.as_bstr())
+                            && let Some(url) = remote.url(gix::remote::Direction::Fetch)
+                        {
+                            urls.insert(name.to_string(), url.to_string());
+                        }
+                    }
+                    Ok(urls)
                 }
+
+                logic(repository_root)
+                    .context("loading remote URLs")
+                    .log_err()
+                    .unwrap_or_default()
             })
             .boxed()
     }
@@ -1949,11 +2204,62 @@ impl GitRepository for RealGitRepository {
     }
 
     fn status(&self, path_prefixes: &[RepoPath]) -> Task<Result<GitStatus>> {
+        use gix::notify::{
+            Changes, PathChange, Scope,
+            plumbing::{EventKind, PathKind},
+        };
+
+        let scope = if path_prefixes.is_empty() || path_prefixes.iter().any(|path| path.is_empty())
+        {
+            Scope::All
+        } else {
+            Scope::Paths(
+                path_prefixes
+                    .iter()
+                    .map(|path| PathChange {
+                        path: path.as_unix_str().into(),
+                        kind: EventKind::Any,
+                        path_kind: PathKind::Any,
+                    })
+                    .collect(),
+            )
+        };
+        self.status_with_changes(
+            path_prefixes,
+            Changes {
+                references: true,
+                worktree: Some(scope),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn status_with_changes(
+        &self,
+        path_prefixes: &[RepoPath],
+        changes: gix::notify::Changes,
+    ) -> Task<Result<GitStatus>> {
+        if self.working_directory.is_none() {
+            return Task::ready(Ok(GitStatus::default()));
+        }
+
         let git = self.git_binary_in_worktree();
-        let args = git_status_args(path_prefixes);
+        let git_dir = self.git_dir.clone();
+        let monitor = self.status_monitor.lock().upgrade();
+        let path_prefixes = path_prefixes.to_vec();
         log::debug!("Checking for git status in {path_prefixes:?}");
         self.executor.spawn(async move {
+            if let Some(status) =
+                Self::gitoxide_status(&git_dir, monitor.as_deref(), &path_prefixes, &changes)
+                    .with_context(|| format!("reading Gitoxide status for {git_dir:?}"))
+                    .log_err()
+                    .flatten()
+            {
+                return Ok(status);
+            }
+
             let git = git?;
+            let args = git_status_args(&path_prefixes);
             let output = git.build_command(&args).output().await?;
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2183,6 +2489,10 @@ impl GitRepository for RealGitRepository {
     }
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>> {
+        if self.working_directory.is_none() {
+            return async { Ok(GitStash::default()) }.boxed();
+        }
+
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -2300,40 +2610,46 @@ impl GitRepository for RealGitRepository {
     }
 
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
-        let git = self.git_binary();
-        let main_worktree_path = original_repo_path_from_common_dir(&self.common_dir);
-        let own_working_directory = (self.git_dir == self.common_dir)
-            .then(|| self.working_directory.clone())
-            .flatten();
+        let repository = self.repository.clone();
+        let can_locate_main_worktree = self.git_dir == self.common_dir
+            || original_repo_path_from_common_dir(&self.common_dir).is_some();
         self.executor
             .spawn(async move {
-                let output = git
-                    .build_command(&["worktree", "list", "--porcelain"])
-                    .output()
-                    .await?;
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let mut worktrees =
-                        parse_worktrees_from_str(&stdout, main_worktree_path.as_deref());
-                    // When the common directory is not `<checkout>/.git`, `git worktree list` prints the Git directory itself as the main worktree.
-                    if main_worktree_path.is_none()
-                        && let Some(index) = main_worktree_index(&stdout, &worktrees)
-                    {
-                        match (own_working_directory, worktrees.get_mut(index)) {
-                            (Some(working_directory), Some(worktree)) => {
-                                worktree.path = working_directory;
-                                worktree.is_main = true;
-                            }
-                            _ => {
-                                worktrees.remove(index);
-                            }
-                        }
-                    }
-                    Ok(worktrees)
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    anyhow::bail!("git worktree list failed: {stderr}");
+                let repository = repository.to_thread_local();
+                let main_repository = repository
+                    .main_repo()
+                    .context("opening main git repository")?;
+                let mut worktrees = Vec::new();
+
+                if can_locate_main_worktree
+                    && let Some(main_worktree) = main_repository.worktree()
+                    && let Some(worktree) = worktree_from_gix_repository(
+                        &main_repository,
+                        main_worktree.base().to_path_buf(),
+                        true,
+                    )?
+                {
+                    worktrees.push(worktree);
                 }
+
+                for linked_worktree in main_repository
+                    .worktrees()
+                    .context("listing linked git worktrees")?
+                {
+                    let path = linked_worktree
+                        .base()
+                        .context("reading linked worktree path")?;
+                    let linked_repository = linked_worktree
+                        .into_repo_with_possibly_inaccessible_worktree()
+                        .context("opening linked git worktree repository")?;
+                    if let Some(worktree) =
+                        worktree_from_gix_repository(&linked_repository, path, false)?
+                    {
+                        worktrees.push(worktree);
+                    }
+                }
+
+                Ok(worktrees)
             })
             .boxed()
     }
@@ -2591,11 +2907,12 @@ impl GitRepository for RealGitRepository {
         line_ending: LineEnding,
     ) -> BoxFuture<'_, Result<crate::blame::Blame>> {
         let git = self.git_binary_in_worktree();
+        let repository = self.repository.clone();
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                crate::blame::Blame::for_path(&git, &path, &content, line_ending).await
+                crate::blame::Blame::for_path(&git, &repository, &path, &content, line_ending).await
             })
             .boxed()
     }
@@ -2606,11 +2923,12 @@ impl GitRepository for RealGitRepository {
         revision: Oid,
     ) -> BoxFuture<'_, Result<crate::blame::Blame>> {
         let git = self.git_binary_in_worktree();
+        let repository = self.repository.clone();
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                crate::blame::Blame::for_path_at_revision(&git, &path, revision).await
+                crate::blame::Blame::for_path_at_revision(&git, &repository, &path, revision).await
             })
             .boxed()
     }
@@ -2648,6 +2966,10 @@ impl GitRepository for RealGitRepository {
         diff: DiffStatType,
         path_prefixes: &[RepoPath],
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>> {
+        if self.working_directory.is_none() {
+            return async { Ok(crate::status::GitDiffStat::default()) }.boxed();
+        }
+
         let path_prefixes = path_prefixes.to_vec();
         let git_binary = self.git_binary_in_worktree();
 
@@ -3439,24 +3761,27 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args()?;
-            // Git parses a few `log` options before `--grep`, so it would read a separate
-            // query like `-q` as one of them.
-            let grep_argument = format!("--grep={}", search_args.query);
-            let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
+            let mut args: Vec<OsString> = vec!["log".into(), SEARCH_COMMIT_FORMAT.into()];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
 
             if hash_query.is_none() {
-                args.push("--fixed-strings");
+                args.push("--fixed-strings".into());
 
                 if !search_args.case_sensitive {
-                    args.push("--regexp-ignore-case");
+                    args.push("--regexp-ignore-case".into());
                 }
 
-                args.push(&grep_argument);
+                // Git parses a few `log` options before `--grep`, so it would read a separate
+                // query like `-q` as one of them.
+                args.push(format!("--grep={}", search_args.query).into());
             }
 
-            args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
+            args.extend(
+                log_source_args
+                    .into_iter()
+                    .map(|arg| OsString::from(arg.as_ref())),
+            );
             let mut command = git.build_command(&args);
             command.stdout(Stdio::piped());
             command.stderr(Stdio::null());
@@ -4452,6 +4777,147 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    #[gpui::test]
+    fn test_repository_monitor_updates_dependencies_in_place(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let repository = gix::init(directory.path()).expect("initialize repository");
+        let repository = RealGitRepository::new(
+            repository.git_dir(),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("open repository")
+        .with_watch_pool(Default::default());
+        let ignore = gix::notify::InvalidationPath {
+            path: directory.path().join("ignore-rules"),
+            changes: gix::notify::Changes {
+                ignores: true,
+                ..Default::default()
+            },
+        };
+        let mut monitor = repository
+            .monitor(&[ignore])
+            .expect("create monitor")
+            .expect("repository monitor is available");
+        let status = monitor.status.clone().expect("worktree status handle");
+        let watches_ignore = |monitor: &GitRepositoryMonitor| {
+            monitor
+                .notifications
+                .options()
+                .additional_paths
+                .iter()
+                .any(|path| path.path.ends_with("ignore-rules") && path.changes.ignores)
+        };
+        assert!(watches_ignore(&monitor));
+        let initial = repository.service_monitor(&mut monitor);
+        assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+        monitor
+            .update_subscriptions(&[])
+            .expect("remove ignore path");
+        assert!(!watches_ignore(&monitor));
+        let outcome = repository.service_monitor(&mut monitor);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(outcome.changes.ignores);
+        assert!(!status.lock().is_closed());
+        assert!(
+            monitor
+                .status
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &status))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_gitoxide_status_matches_git_with_and_without_monitor(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let root = directory.path();
+        git_init_repo(root);
+        for name in [
+            "conflict",
+            "recreated",
+            "partially-staged",
+            "deleted",
+            "tracked",
+        ] {
+            fs::write(root.join(name), "original\n").expect("write tracked file");
+        }
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "Initial"]);
+        git_command(root, ["branch", "other"]);
+        fs::write(root.join("conflict"), "ours\n").expect("write ours");
+        git_command(root, ["commit", "-am", "Ours"]);
+        git_command(root, ["switch", "other"]);
+        fs::write(root.join("conflict"), "theirs\n").expect("write theirs");
+        git_command(root, ["commit", "-am", "Theirs"]);
+        git_command(root, ["switch", "main"]);
+        git_command(root, ["read-tree", "-m", "HEAD^", "HEAD", "other"]);
+
+        fs::remove_file(root.join("deleted")).expect("delete tracked file");
+        git_command(root, ["rm", "recreated"]);
+        fs::write(root.join("recreated"), "recreated\n").expect("recreate removed file");
+        fs::write(root.join("partially-staged"), "staged\n").expect("edit to stage");
+        git_command(root, ["add", "partially-staged"]);
+        fs::write(root.join("partially-staged"), "unstaged\n").expect("edit staged file");
+        fs::write(root.join("intent"), "intent\n").expect("write intent-to-add file");
+        git_command(root, ["add", "-N", "intent"]);
+        fs::create_dir(root.join("folder")).expect("create untracked directory");
+        fs::write(root.join("folder/new"), "untracked\n").expect("write untracked file");
+        fs::write(root.join(".gitignore"), "ignored\n").expect("write ignore rule");
+        fs::write(root.join("ignored"), "ignored\n").expect("write ignored file");
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("tracked")).expect("remove file before replacing it");
+            std::os::unix::fs::symlink("intent", root.join("tracked"))
+                .expect("replace with symlink");
+        }
+
+        let mut repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open repository");
+        let expected: GitStatus = repository
+            .git_binary_in_worktree()
+            .expect("worktree Git command")
+            .run_raw(&git_status_args(&[]))
+            .await
+            .expect("read porcelain status")
+            .parse()
+            .expect("parse porcelain status");
+        repository.any_git_binary_path = root.join("missing-git");
+        assert_eq!(
+            repository
+                .status(&[])
+                .await
+                .expect("unmonitored status")
+                .entries,
+            expected.entries,
+        );
+        let mut monitor = repository
+            .monitor(&[])
+            .expect("start monitor")
+            .expect("available monitor");
+        repository.service_monitor(&mut monitor);
+        assert_eq!(
+            repository
+                .status(&[])
+                .await
+                .expect("monitored status")
+                .entries,
+            expected.entries,
+        );
+        let handle = monitor.status.as_ref().expect("worktree status handle");
+        assert!(handle.lock().snapshot().is_some());
+
+        fs::write(root.join("partially-staged"), "staged\n").expect("revert unstaged edit");
+        let path = repo_path("partially-staged");
+        let scoped = repository
+            .status(std::slice::from_ref(&path))
+            .await
+            .expect("scoped status");
+        assert_eq!(&*scoped.entries, &[(path, StatusCode::Modified.index())]);
+    }
+
     #[test]
     fn test_create_ref_requires_ref_to_not_exist() {
         assert_eq!(
@@ -5425,11 +5891,33 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_real_git_repository_new_discovers_from_nested_directory(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let nested_dir = repo_dir.path().join("gix").join("src");
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let repository =
+            RealGitRepository::new(&nested_dir, None, Some("git".into()), cx.executor()).unwrap();
+
+        assert_same_path(&repository.git_dir, repo_dir.path().join(".git"));
+        assert_same_path(&repository.common_dir, repo_dir.path().join(".git"));
+        assert_same_path(
+            repository.working_directory.as_ref().unwrap(),
+            repo_dir.path(),
+        );
+    }
+
+    #[gpui::test]
     async fn test_check_access(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
 
         let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
         let repository = RealGitRepository::new(
             &repo_dir.path().join(".git"),
             None,
@@ -5438,6 +5926,7 @@ mod tests {
         )
         .unwrap();
 
+        fs::remove_dir_all(repo_dir.path().join(".git")).expect("failed to remove repository");
         assert!(repository.check_access().await.is_err());
         git_init_repo(repo_dir.path());
         assert_eq!(repository.check_access().await.unwrap(), GitAccess::Yes);
@@ -5529,7 +6018,122 @@ mod tests {
         assert_same_path(&repository.common_dir, repo_dir.join(".git"));
         assert_same_path(
             original_repo_path_from_common_dir(&repository.common_dir).unwrap(),
-            repo_dir,
+            &repo_dir,
+        );
+
+        let worktree_git_dir = linked_worktree_git_dir(&worktree_dir).unwrap();
+        let repository =
+            RealGitRepository::new(&worktree_git_dir, None, Some("git".into()), cx.executor())
+                .unwrap();
+
+        assert_same_path(
+            repository.working_directory.as_ref().unwrap(),
+            &worktree_dir,
+        );
+        assert_same_path(&repository.git_dir, &worktree_git_dir);
+        assert_same_path(&repository.common_dir, repo_dir.join(".git"));
+
+        fs::write(worktree_dir.join("file.txt"), "changed").unwrap();
+        let status = repository.status(&[]).await.unwrap();
+        assert!(
+            !status.entries.is_empty(),
+            "status should report changes when opening from linked worktree metadata"
+        );
+        let diff_stat = repository
+            .diff_stat(DiffStatType::HeadToWorktree, &[])
+            .await
+            .unwrap();
+        assert!(
+            !diff_stat.entries.is_empty(),
+            "diff stat should report changes when opening from linked worktree metadata"
+        );
+
+        let bare_repo_dir = temp_dir.path().join("repo.git");
+        let bare_worktree_dir = temp_dir.path().join("bare-worktree");
+        git_command(
+            temp_dir.path(),
+            [
+                OsString::from("clone"),
+                OsString::from("--bare"),
+                repo_dir.as_os_str().into(),
+                bare_repo_dir.as_os_str().into(),
+            ],
+        );
+        git_command(
+            temp_dir.path(),
+            [
+                OsString::from("--git-dir"),
+                bare_repo_dir.as_os_str().into(),
+                OsString::from("worktree"),
+                OsString::from("add"),
+                OsString::from("-b"),
+                OsString::from("bare-feature"),
+                bare_worktree_dir.as_os_str().into(),
+                OsString::from("main"),
+            ],
+        );
+
+        let bare_worktree_git_dir = linked_worktree_git_dir(&bare_worktree_dir).unwrap();
+        let repository = RealGitRepository::new(
+            &bare_worktree_git_dir,
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        assert_same_path(
+            repository.working_directory.as_ref().unwrap(),
+            &bare_worktree_dir,
+        );
+        assert_same_path(&repository.git_dir, &bare_worktree_git_dir);
+        assert_same_path(&repository.common_dir, &bare_repo_dir);
+
+        let worktrees = repository.worktrees().await.unwrap();
+        assert_eq!(worktrees.len(), 1);
+        assert!(!worktrees[0].is_main);
+        assert_same_path(&worktrees[0].path, &bare_worktree_dir);
+    }
+
+    #[gpui::test]
+    async fn test_real_git_repository_new_resolves_separate_git_dir_gitfile(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let git_dir = temp_dir.path().join("repo-gitdir");
+        git_command(
+            temp_dir.path(),
+            [
+                OsString::from("init"),
+                OsString::from("--separate-git-dir"),
+                git_dir.as_os_str().into(),
+                repo_dir.as_os_str().into(),
+            ],
+        );
+
+        let repository = RealGitRepository::new(
+            &repo_dir.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        assert_same_path(repository.working_directory.as_ref().unwrap(), &repo_dir);
+        assert_same_path(&repository.git_dir, &git_dir);
+        assert_same_path(&repository.common_dir, &git_dir);
+        assert_eq!(
+            repository
+                .git_binary_in_worktree()
+                .unwrap()
+                .run(&["rev-parse", "--is-bare-repository"])
+                .await
+                .unwrap(),
+            "false"
         );
     }
 
@@ -5564,6 +6168,16 @@ mod tests {
                 .unwrap(),
             "true"
         );
+        assert!(repository.status(&[]).await.unwrap().entries.is_empty());
+        assert!(
+            repository
+                .diff_stat(DiffStatType::HeadToWorktree, &[])
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(repository.stash_entries().await.unwrap().entries.is_empty());
     }
 
     #[gpui::test]
@@ -5768,9 +6382,7 @@ mod tests {
         };
 
         assert!(
-            error
-                .to_string()
-                .contains("expected .git file to start with 'gitdir: '"),
+            error.to_string().contains("creating gitoxide repository"),
             "unexpected error: {error:#}"
         );
     }
@@ -6466,6 +7078,62 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_blame_contents(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repository_directory = tempfile::tempdir().expect("create repository directory");
+        git_init_repo(repository_directory.path());
+        git_command(
+            repository_directory.path(),
+            ["config", "core.autocrlf", "false"],
+        );
+        let repository = RealGitRepository::new(
+            &repository_directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("open repository");
+
+        let mut previous = None;
+        for line_ending in [LineEnding::Unix, LineEnding::Windows] {
+            for line_count in [1, 4096] {
+                for trailing_newline in [false, true] {
+                    let mut contents =
+                        format!("committed λ {line_ending:?} {line_count} {trailing_newline}\n")
+                            .repeat(line_count);
+                    if !trailing_newline {
+                        contents.pop();
+                    }
+                    fs::write(
+                        repository_directory.path().join("file"),
+                        contents.replace('\n', line_ending.as_str()),
+                    )
+                    .expect("write committed contents");
+                    git_command(repository_directory.path(), ["add", "file"]);
+                    git_command(repository_directory.path(), ["commit", "-m", "Contents"]);
+                    let committed_sha: Oid =
+                        git_command_output(repository_directory.path(), ["rev-parse", "HEAD"])
+                            .parse()
+                            .expect("parse commit ID");
+
+                    let blame = repository
+                        .blame(repo_path("file"), Rope::from(contents), line_ending)
+                        .await
+                        .expect("blame buffer contents");
+                    assert_eq!(blame.entries.len(), 1);
+                    let entry = blame.entries.first().expect("committed blame entry");
+                    assert_eq!(entry.sha, committed_sha);
+                    assert_eq!(entry.range, 0..line_count as u32);
+                    assert_eq!(entry.previous_sha_and_filename(), previous);
+                    previous = Some((committed_sha, "file"));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_blame_at_revision(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -6486,13 +7154,20 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "First commit"]);
         let first_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
 
-        fs::write(repo_dir.path().join(file_name), "line one\nline two\n").unwrap();
+        let renamed_file = "renamed file";
+        fs::rename(
+            repo_dir.path().join(file_name),
+            repo_dir.path().join(renamed_file),
+        )
+        .expect("rename the historically blamed file");
+        fs::write(repo_dir.path().join(renamed_file), "line one\nline two\n")
+            .expect("edit the file in the rename commit");
         git_command(repo_dir.path(), ["add", "-A"]);
         git_command(repo_dir.path(), ["commit", "-m", "Second commit"]);
         let second_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
 
         let blame_at_head = repo
-            .blame_at_revision(repo_path(file_name), second_sha.parse().unwrap())
+            .blame_at_revision(repo_path(renamed_file), second_sha.parse().unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -6513,7 +7188,7 @@ mod tests {
                 (
                     second_sha.clone(),
                     1..2,
-                    file_name.to_owned(),
+                    renamed_file.to_owned(),
                     Some(format!("{first_sha} {file_name}"))
                 ),
             ]
@@ -6956,6 +7631,53 @@ mod tests {
             worktree_path.canonicalize().unwrap(),
         );
 
+        let repo_from_linked_worktree = RealGitRepository::new(
+            &worktree_path.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let worktrees_from_linked_worktree = repo_from_linked_worktree.worktrees().await.unwrap();
+        assert_eq!(worktrees_from_linked_worktree.len(), 2);
+        assert!(
+            worktrees_from_linked_worktree
+                .iter()
+                .any(|worktree| worktree.is_main
+                    && worktree.path.canonicalize().unwrap() == repo_dir.canonicalize().unwrap())
+        );
+        assert!(
+            worktrees_from_linked_worktree
+                .iter()
+                .any(|worktree| !worktree.is_main
+                    && worktree.path.canonicalize().unwrap()
+                        == worktree_path.canonicalize().unwrap())
+        );
+
+        let detached_worktree_path = worktrees_dir.join("detached-worktree");
+        repo.create_worktree(
+            CreateWorktreeTarget::Detached {
+                base_sha: Some("HEAD".to_string()),
+            },
+            detached_worktree_path.clone(),
+        )
+        .await
+        .unwrap();
+        let worktrees = repo.worktrees().await.unwrap();
+        assert_eq!(worktrees.len(), 3);
+        let detached_worktree = worktrees
+            .iter()
+            .find(|worktree| {
+                worktree.path.canonicalize().unwrap()
+                    == detached_worktree_path.canonicalize().unwrap()
+            })
+            .expect("should find detached worktree");
+        assert_eq!(detached_worktree.ref_name, None);
+        assert_eq!(
+            detached_worktree.display_name(),
+            &detached_worktree.sha[..SHORT_SHA_LENGTH]
+        );
+
         // The new worktree's git metadata directory should report a creation
         // time, resolved via the worktree's `.git` file.
         let created_at = repo
@@ -7039,37 +7761,6 @@ mod tests {
             paths_and_main_flags(linked.worktrees().await.unwrap()),
             vec![(linked_path, false)]
         );
-    }
-
-    #[test]
-    fn test_main_worktree_index() {
-        let worktree = |path: &str, is_bare: bool| Worktree {
-            path: PathBuf::from(path),
-            ref_name: None,
-            sha: "abc123".into(),
-            is_main: false,
-            is_bare,
-        };
-        let indices = [
-            (
-                "worktree /clones/repo.git\nHEAD abc123\n\nworktree /linked\nHEAD abc123\n\n",
-                vec![worktree("/clones/repo.git", false), worktree("/linked", false)],
-            ),
-            (
-                "worktree /clones/repo.git\r\nHEAD abc123\r\n\r\nworktree /linked\r\nHEAD abc123\r\n",
-                vec![worktree("/linked", false), worktree("/clones/repo.git", false)],
-            ),
-            (
-                "worktree /repo.git\nHEAD abc123\nbare\n\nworktree /linked\nHEAD abc123\n\n",
-                vec![worktree("/repo.git", true), worktree("/linked", false)],
-            ),
-            (
-                "worktree /repo.git\nbare\n\nworktree /linked\nHEAD abc123\n\n",
-                vec![worktree("/linked", false)],
-            ),
-        ]
-        .map(|(raw_worktrees, worktrees)| main_worktree_index(raw_worktrees, &worktrees));
-        assert_eq!(indices, [Some(0), Some(1), None, None]);
     }
 
     #[gpui::test]
@@ -7582,39 +8273,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_parse_remote_urls() {
-        let stdout = concat!(
-            "origin\thttps://github.com/zed-industries/zed.git (fetch) [blob:none]\n",
-            "origin\thttps://github.com/zed-industries/zed.git (push)\n",
-            "upstream\t/Users/user/My Projects/upstream.git (fetch)\n",
-            "upstream\t/Users/user/My Projects/upstream.git (push)\n",
-            "a\t/x (fetch) dir (fetch)\n",
-            "a\t/x (fetch) dir (push)\n",
-            "archive\t/tmp/remote [archive].git (fetch)\n",
-            "archive\t/tmp/remote [archive].git (push)\n",
-        );
-
-        let remote_urls = parse_remote_urls(stdout);
-        assert_eq!(remote_urls.len(), 4);
-        assert_eq!(
-            remote_urls.get("origin").map(String::as_str),
-            Some("https://github.com/zed-industries/zed.git")
-        );
-        assert_eq!(
-            remote_urls.get("upstream").map(String::as_str),
-            Some("/Users/user/My Projects/upstream.git")
-        );
-        assert_eq!(
-            remote_urls.get("a").map(String::as_str),
-            Some("/x (fetch) dir")
-        );
-        assert_eq!(
-            remote_urls.get("archive").map(String::as_str),
-            Some("/tmp/remote [archive].git")
-        );
-    }
-
     #[gpui::test]
     async fn test_remote_urls(cx: &mut TestAppContext) {
         disable_git_global_config();
@@ -7658,8 +8316,25 @@ mod tests {
             .await
             .unwrap();
 
+        for (name, url) in [
+            ("a", "/x (fetch) dir"),
+            ("archive", "/tmp/remote [archive].git"),
+        ] {
+            git.run(&["remote", "add", name, url])
+                .await
+                .expect("failed to add remote");
+        }
+
         let remote_urls = repo.remote_urls().await;
-        assert_eq!(remote_urls.len(), 2);
+        assert_eq!(remote_urls.len(), 4);
+        assert_eq!(
+            remote_urls.get("a").map(String::as_str),
+            Some("/x (fetch) dir")
+        );
+        assert_eq!(
+            remote_urls.get("archive").map(String::as_str),
+            Some("/tmp/remote [archive].git")
+        );
         assert_eq!(
             remote_urls.get("origin").unwrap(),
             "https://github.com/zed-industries/zed.git"
