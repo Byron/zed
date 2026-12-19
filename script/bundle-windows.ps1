@@ -191,14 +191,21 @@ function ZipZedAndItsFriendsDebug {
     $items = @(
         ".\$CargoOutDir\zed.pdb",
         ".\$CargoOutDir\cli.pdb",
-        ".\$CargoOutDir\auto_update_helper.pdb",
-        ".\$CargoOutDir\remote_server.pdb"
+        ".\$CargoOutDir\auto_update_helper.pdb"
     )
     if ($explorerCommandClsid) {
         $items += ".\$CargoOutDir\explorer_command.pdb"
     }
+    if (ShouldBundleRemoteServer) {
+        $items += ".\$CargoOutDir\remote_server.pdb"
+    }
 
     Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
+}
+
+function ShouldBundleRemoteServer {
+    $value = $env:ZED_BUNDLE_REMOTE_SERVER
+    return $value -in @("1", "true", "TRUE", "yes", "YES", "on", "ON")
 }
 
 
@@ -353,7 +360,12 @@ CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
-BuildRemoteServer
+if (ShouldBundleRemoteServer) {
+    BuildRemoteServer
+}
+else {
+    Write-Output "Skipping remote_server bundle artifact. Set ZED_BUNDLE_REMOTE_SERVER=1 to include it."
+}
 if ($explorerCommandClsid) {
     cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
     MakeAppx
