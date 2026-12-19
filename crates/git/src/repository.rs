@@ -732,6 +732,10 @@ pub enum LogSource {
     #[default]
     All,
     Branch(SharedString),
+    BranchExcluding {
+        branch: SharedString,
+        excluding: SharedString,
+    },
     Sha(Oid),
     Path(RepoPath),
 }
@@ -749,6 +753,15 @@ impl LogSource {
             LogSource::Branch(branch) => {
                 ensure_revision_is_not_an_option(branch)?;
                 vec![Cow::Borrowed(branch.as_str())]
+            }
+            LogSource::BranchExcluding { branch, excluding } => {
+                ensure_revision_is_not_an_option(branch)?;
+                ensure_revision_is_not_an_option(excluding)?;
+                vec![
+                    Cow::Borrowed(branch.as_str()),
+                    Cow::Borrowed("--not"),
+                    Cow::Borrowed(excluding.as_str()),
+                ]
             }
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
@@ -6487,6 +6500,38 @@ mod tests {
                 SharedString::from("refs/remotes/origin/main"),
             ]
         );
+    }
+
+    #[test]
+    fn test_log_source_appends_branch_exclusion_args() -> Result<()> {
+        let log_source = LogSource::BranchExcluding {
+            branch: "feature".into(),
+            excluding: "origin/main".into(),
+        };
+        assert_eq!(
+            log_source.get_args()?,
+            ["feature", "--not", "origin/main", "--"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_log_source_rejects_option_like_branch_exclusions() {
+        for (branch, excluding) in [("-q", "main"), ("feature", "-q")] {
+            let source = LogSource::BranchExcluding {
+                branch: branch.into(),
+                excluding: excluding.into(),
+            };
+            assert!(source.get_args().is_err());
+        }
+    }
+
+    #[test]
+    fn test_log_source_appends_sha_as_hex_arg() -> Result<()> {
+        let sha = "0000000000000000000000000000000000000001";
+        let log_source = LogSource::Sha(Oid::from_str(sha)?);
+        assert_eq!(log_source.get_args()?, [sha, "--"]);
+        Ok(())
     }
 
     #[gpui::test]
