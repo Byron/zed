@@ -1206,6 +1206,8 @@ pub struct Editor {
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
     outline_symbols_at_cursor: Option<(BufferId, Vec<OutlineItem<Anchor>>)>,
+    rust_module_path: Option<(BufferId, Vec<rust_analyzer_ext::RustModule>)>,
+    rust_module_path_task: Task<()>,
     sticky_headers_task: Task<()>,
     sticky_headers: Option<Vec<OutlineItem<Anchor>>>,
     pub(crate) colorize_brackets_task: Task<()>,
@@ -2157,6 +2159,7 @@ impl Editor {
                             editor.refresh_runnables(Some(buffer_id), window, cx);
                             editor.invalidate_semantic_tokens(Some(buffer_id));
                             editor.update_lsp_data(Some(buffer_id), window, cx);
+                            editor.refresh_rust_module_path(cx);
                             editor.refresh_inlay_hints(
                                 InlayHintRefreshReason::LanguageServerRegistered,
                                 cx,
@@ -2589,6 +2592,8 @@ impl Editor {
             lsp_document_symbols: HashMap::default(),
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
             outline_symbols_at_cursor: None,
+            rust_module_path: None,
+            rust_module_path_task: Task::ready(()),
             sticky_headers_task: Task::ready(()),
             sticky_headers: None,
             colorize_brackets_task: Task::ready(()),
@@ -10238,6 +10243,7 @@ impl Editor {
                     self.register_buffer(*buffer_id, cx);
                     self.invalidate_semantic_tokens(Some(*buffer_id));
                     self.update_lsp_data(Some(*buffer_id), window, cx);
+                    self.refresh_rust_module_path(cx);
                     self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                     self.refresh_document_highlights(cx);
                 }
@@ -10265,6 +10271,7 @@ impl Editor {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
                 }
 
+                self.refresh_rust_module_path(cx);
                 cx.emit(EditorEvent::TitleChanged);
                 cx.emit(EditorEvent::FileHandleChanged);
             }
@@ -10983,6 +10990,7 @@ impl Editor {
     fn handle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cursor_animations.clear();
         cx.emit(EditorEvent::Focused);
+        self.refresh_rust_module_path(cx);
 
         if let Some(descendant) = self
             .last_focused_descendant
@@ -11429,6 +11437,9 @@ impl Editor {
         self.refresh_folding_ranges(for_buffer, window, cx);
         self.refresh_code_lenses(for_buffer, window, cx);
         self.refresh_document_symbols(for_buffer, cx);
+        if for_buffer.is_none() {
+            self.refresh_rust_module_path(cx);
+        }
     }
 
     fn lsp_data_buffers(
@@ -11687,10 +11698,12 @@ impl Editor {
                     )
                     .unwrap_or_else(|| multi_buffer.title(cx).to_string())
             });
-            vec![HighlightedText {
+            let mut breadcrumbs = vec![HighlightedText {
                 text: text.into(),
                 highlights: vec![],
-            }]
+            }];
+            breadcrumbs.extend(self.rust_module_breadcrumb(buffer.read(cx).remote_id(), cx));
+            breadcrumbs
         } else {
             Vec::new()
         };
