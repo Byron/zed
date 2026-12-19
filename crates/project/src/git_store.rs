@@ -1270,7 +1270,10 @@ impl GitStore {
         _subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
             let setting = ProjectSettings::get_global(cx).git.diff_base;
             this.set_diff_base(setting, cx);
-            this.activate_parked_repositories_where_parking_disabled(cx);
+            this.activate_parked_repositories(
+                |this, parked, cx| !this.should_park_repository(parked, cx),
+                cx,
+            );
         }));
         _subscriptions.push(
             cx.observe_global::<GlobalGitConfigWritten>(|git_store, cx| {
@@ -2935,13 +2938,6 @@ impl GitStore {
                 ..
             } = update
             {
-                let Some(worktree) = self
-                    .worktree_store
-                    .read(cx)
-                    .worktree_for_id(worktree_id, cx)
-                else {
-                    continue;
-                };
                 let parked_repository = ParkedRepository {
                     worktree_id,
                     work_directory_id: update.work_directory_id,
@@ -2950,7 +2946,9 @@ impl GitStore {
                     repository_dir_abs_path: repository_dir_abs_path.clone(),
                     common_dir_abs_path: common_dir_abs_path.clone(),
                 };
-                if self.should_park_repository(&parked_repository, &worktree, cx) {
+                if self.should_park_repository(&parked_repository, cx)
+                    && !self.has_open_buffer_under(work_directory_abs_path, cx)
+                {
                     self.parked_repositories.retain(|parked| {
                         parked.worktree_id != parked_repository.worktree_id
                             || parked.work_directory_id != parked_repository.work_directory_id
@@ -3030,43 +3028,47 @@ impl GitStore {
         }
     }
 
-    fn should_park_repository(
-        &self,
-        repository: &ParkedRepository,
-        worktree: &Entity<Worktree>,
-        cx: &App,
-    ) -> bool {
-        if !Self::parking_enabled(repository.worktree_id, cx) {
-            return false;
-        }
-        let worktree = worktree.read(cx);
-        if worktree.root_repo_common_dir().is_some() {
-            return false;
-        }
-        let deep_enough = match repository
-            .work_directory_abs_path
-            .strip_prefix(worktree.abs_path())
-        {
-            Ok(relative_path) => relative_path.components().count() >= MIN_PARKED_REPOSITORY_DEPTH,
-            Err(_) => false,
+    fn should_park_repository(&self, repository: &ParkedRepository, cx: &App) -> bool {
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(repository.worktree_id, cx)
+        else {
+            return true;
         };
-        deep_enough
+        let worktree = worktree.read(cx);
+        // Search and language servers can recursively scan ignored build outputs and
+        // fixtures. A scan alone shouldn't start a Git monitor for every checkout.
+        if worktree
+            .entry_for_id(repository.work_directory_id)
+            .is_some_and(|entry| {
+                !entry.path.is_empty() && entry.is_ignored && !entry.is_always_included
+            })
+        {
+            return true;
+        }
+
+        worktree.root_repo_common_dir().is_none()
+            && Self::parking_enabled(repository.worktree_id, cx)
+            && repository
+                .work_directory_abs_path
+                .strip_prefix(worktree.abs_path())
+                .is_ok_and(|path| path.components().count() >= MIN_PARKED_REPOSITORY_DEPTH)
             && !self.repositories.values().any(|active_repository| {
                 repository
                     .work_directory_abs_path
                     .starts_with(&active_repository.read(cx).work_directory_abs_path)
             })
-            && !self.buffer_store.read(cx).buffers().any(|buffer| {
-                buffer
-                    .read(cx)
-                    .project_path(cx)
-                    .and_then(|project_path| {
-                        self.worktree_store.read(cx).absolutize(&project_path, cx)
-                    })
-                    .is_some_and(|abs_path| {
-                        abs_path.starts_with(&repository.work_directory_abs_path)
-                    })
-            })
+    }
+
+    fn has_open_buffer_under(&self, path: &Path, cx: &App) -> bool {
+        self.buffer_store.read(cx).buffers().any(|buffer| {
+            buffer
+                .read(cx)
+                .project_path(cx)
+                .and_then(|project_path| self.worktree_store.read(cx).absolutize(&project_path, cx))
+                .is_some_and(|abs_path| abs_path.starts_with(path))
+        })
     }
 
     fn parking_enabled(worktree_id: WorktreeId, cx: &App) -> bool {
@@ -3097,7 +3099,7 @@ impl GitStore {
 
     fn activate_parked_repositories(
         &mut self,
-        mut should_activate: impl FnMut(&ParkedRepository) -> bool,
+        should_activate: impl Fn(&Self, &ParkedRepository, &App) -> bool,
         cx: &mut Context<Self>,
     ) {
         if self.parked_repositories.is_empty() {
@@ -3105,27 +3107,11 @@ impl GitStore {
         }
         let (to_activate, to_keep) = mem::take(&mut self.parked_repositories)
             .into_iter()
-            .partition::<Vec<_>, _>(|parked| should_activate(parked));
+            .partition::<Vec<_>, _>(|parked| should_activate(self, parked, cx));
         self.parked_repositories = to_keep;
         for parked in to_activate {
             self.register_local_repository(parked, cx);
         }
-    }
-
-    fn activate_parked_repositories_where_parking_disabled(&mut self, cx: &mut Context<Self>) {
-        let activatable_worktree_ids = self
-            .parked_repositories
-            .iter()
-            .map(|parked| parked.worktree_id)
-            .filter(|worktree_id| !Self::parking_enabled(*worktree_id, cx))
-            .collect::<HashSet<_>>();
-        if activatable_worktree_ids.is_empty() {
-            return;
-        }
-        self.activate_parked_repositories(
-            |parked| activatable_worktree_ids.contains(&parked.worktree_id),
-            cx,
-        );
     }
 
     fn register_local_repository(&mut self, repository: ParkedRepository, cx: &mut Context<Self>) {
@@ -3214,10 +3200,11 @@ impl GitStore {
         cx: &mut Context<Self>,
     ) {
         self.activate_parked_repositories(
-            |parked| {
+            |this, parked, cx| {
                 parked
                     .work_directory_abs_path
                     .starts_with(work_directory_abs_path)
+                    && !this.should_park_repository(parked, cx)
             },
             cx,
         );
@@ -3230,7 +3217,7 @@ impl GitStore {
 
     #[cfg(feature = "test-support")]
     pub fn activate_all_parked_repositories(&mut self, cx: &mut Context<Self>) {
-        self.activate_parked_repositories(|_| true, cx);
+        self.activate_parked_repositories(|_, _, _| true, cx);
     }
 
     fn activate_parked_repositories_for_buffer(
@@ -3247,7 +3234,7 @@ impl GitStore {
             .and_then(|project_path| self.worktree_store.read(cx).absolutize(&project_path, cx))
         {
             self.activate_parked_repositories(
-                |parked| abs_path.starts_with(&parked.work_directory_abs_path),
+                |_, parked, _| abs_path.starts_with(&parked.work_directory_abs_path),
                 cx,
             );
         }

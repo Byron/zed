@@ -6555,6 +6555,16 @@ impl BackgroundScanner {
             let mut entry = entry.clone();
             path_entry.scan_id = state.snapshot.scan_id;
             entry.is_ignored = is_ignored;
+            if !is_ignored && entry.is_dir() {
+                // A previously discovered repository can now start monitoring even
+                // though its .git entry didn't change.
+                state
+                    .snapshot
+                    .git_repositories
+                    .update(&entry_id, |repository| {
+                        repository.git_dir_scan_id = path_entry.scan_id;
+                    });
+            }
             if let Err(index) = state.changed_paths.binary_search(&path) {
                 state.changed_paths.insert(index, path);
             }
