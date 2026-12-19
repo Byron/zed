@@ -2134,6 +2134,7 @@ mod repository_activation_tests {
 
     use fs::{FakeFs, Fs, RemoveOptions};
     use gpui::{BorrowAppContext, Entity, TestAppContext};
+    use postage::prelude::Stream as _;
     use project::git_store::GitStoreEvent;
     use serde_json::json;
     use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
@@ -2208,6 +2209,68 @@ mod repository_activation_tests {
             &[path!("/root"), path!("/root/vendor/x")],
             &[],
         );
+    }
+
+    #[gpui::test]
+    async fn test_scanning_ignored_repositories_defers_activation_until_open(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, project) = build_project(
+            cx,
+            json!({
+                ".git": {},
+                ".gitignore": "generated/\n",
+                "generated": {
+                    "first": {
+                        ".git": {},
+                        "file.txt": "",
+                        "child": { ".git": {} }
+                    },
+                    "second": { ".git": {} }
+                }
+            }),
+        )
+        .await;
+        project
+            .read_with(cx, |project, cx| {
+                project
+                    .worktrees(cx)
+                    .next()
+                    .expect("worktree")
+                    .read(cx)
+                    .as_local()
+                    .expect("local worktree")
+                    .add_path_prefix_to_scan(rel_path("generated").into())
+            })
+            .recv()
+            .await;
+        cx.run_until_parked();
+
+        let root = path!("/root");
+        let first = path!("/root/generated/first");
+        let child = path!("/root/generated/first/child");
+        let second = path!("/root/generated/second");
+        assert_repositories(&project, cx, &[root], &[first, child, second]);
+
+        set_file_scan_depth(cx, 1);
+        cx.run_until_parked();
+        assert_repositories(&project, cx, &[root], &[first, child, second]);
+
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/generated/first/file.txt"), cx)
+            })
+            .await
+            .expect("open ignored file");
+        cx.run_until_parked();
+        assert_repositories(&project, cx, &[root, first], &[child, second]);
+
+        fs.write(Path::new(path!("/root/.gitignore")), b"")
+            .await
+            .expect("unignore repositories");
+        cx.run_until_parked();
+        assert_repositories(&project, cx, &[root, first, child, second], &[]);
     }
 
     #[gpui::test]
