@@ -21,7 +21,7 @@ use gpui::{
 };
 use markdown::{Markdown, MarkdownElement};
 use project::{
-    git_store::Repository,
+    git_store::{CommitDiff, Repository},
     project_settings::{InlineBlameLocation, ProjectSettings},
 };
 use settings::Settings as _;
@@ -434,6 +434,47 @@ impl BlameRenderer for GitBlameRenderer {
             .boundary
             .then(|| shallow_boundary_notice(repository.clone(), workspace.clone(), window, cx))
             .flatten();
+        let previous_revision = blame.previous_revision_target();
+        let source_path = (!blame.boundary && !blame.sha.is_zero())
+            .then(|| RepoPath::new(&blame.filename).ok())
+            .flatten();
+        let previous_revision_button =
+            (previous_revision.is_some() || source_path.is_some()).then(|| {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                let source_revision = blame.sha;
+                Button::new(
+                    "blame-previous-revision",
+                    if previous_revision.is_some() {
+                        "Blame Previous Revision"
+                    } else {
+                        "Find Previous Revision"
+                    },
+                )
+                .color(Color::Muted)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some((revision, path)) = &previous_revision {
+                        open_buffer_blame_at_revision(
+                            repository.clone(),
+                            workspace.clone(),
+                            path.clone(),
+                            *revision,
+                            window,
+                            cx,
+                        );
+                    } else if let Some(path) = &source_path {
+                        find_previous_blame_revision(
+                            repository.clone(),
+                            workspace.clone(),
+                            path.clone(),
+                            source_revision,
+                            window,
+                            cx,
+                        );
+                    }
+                })
+            });
 
         Some(
             tooltip_container(cx, |this, cx| {
@@ -482,6 +523,7 @@ impl BlameRenderer for GitBlameRenderer {
                                     .border_t_1()
                                     .border_color(cx.theme().colors().border_variant)
                                     .child(absolute_timestamp)
+                                    .children(previous_revision_button)
                                     .child(
                                         h_flex()
                                             .gap_1()
@@ -651,6 +693,86 @@ fn deploy_blame_entry_context_menu(
     });
 }
 
+fn find_previous_blame_revision(
+    repository: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    path: RepoPath,
+    revision: Oid,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let diff = repository
+        .read(cx)
+        .load_commit_diff(revision.to_string(), false, cx);
+    window
+        .spawn(cx, {
+            let workspace = workspace.clone();
+            async move |cx| {
+                let diff = diff.await?;
+                let previous_path = cx
+                    .background_spawn(async move { moved_file_source(&diff, &path) })
+                    .await
+                    .context("No previous revision found for this file")?;
+                let parent = repository
+                    .read_with(cx, |repository, cx| {
+                        repository.show_commit(format!("{revision}^"), cx)
+                    })
+                    .await?;
+                let parent = parent.sha.parse()?;
+                cx.update(|window, cx| {
+                    open_buffer_blame_at_revision(
+                        repository,
+                        workspace,
+                        previous_path,
+                        parent,
+                        window,
+                        cx,
+                    );
+                })?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .detach_and_notify_err(workspace, window, cx);
+}
+
+fn moved_file_source(diff: &CommitDiff, path: &RepoPath) -> Option<RepoPath> {
+    let destination = diff
+        .files
+        .iter()
+        .find(|file| &file.path == path && file.old_text.is_none() && !file.is_binary)?
+        .new_text
+        .as_deref()?;
+    let normalize = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| line.chars().any(char::is_alphanumeric))
+            .fold(String::new(), |mut normalized, line| {
+                normalized.push_str(line);
+                normalized.push('\n');
+                normalized
+            })
+    };
+    let destination = normalize(destination);
+    let line_count = destination.lines().count();
+    // A split can reindent most of a file. Require a clear match based on the
+    // meaningful lines that survive in order, since none of the paths matched a rename.
+    let required = (line_count - line_count / 5).max(3);
+    let mut matches = diff
+        .files
+        .iter()
+        .filter(|file| file.new_text.is_none() && !file.is_binary)
+        .filter_map(|file| {
+            let old_text = normalize(file.old_text.as_deref()?);
+            let changed: usize = buffer_diff::changed_row_ranges(&old_text, &destination)
+                .into_iter()
+                .map(|(_, rows)| rows.len())
+                .sum();
+            (line_count.saturating_sub(changed) >= required).then_some(&file.path)
+        });
+    let source = matches.next()?;
+    matches.next().is_none().then(|| source.clone())
+}
+
 fn open_buffer_blame_at_revision(
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
@@ -795,4 +917,64 @@ fn existing_blame_editor(
             let blob = (file.as_ref() as &dyn std::any::Any).downcast_ref::<GitBlob>()?;
             (blob.path == *path).then_some(editor)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git::repository::repo_path;
+    use project::git_store::CommitFile;
+
+    #[test]
+    fn test_moved_file_source() {
+        let source = repo_path("module.rs");
+        let destination = repo_path("module/function.rs");
+        let old_text = "mod nested {
+    let total = sum(elements);
+    report(total);
+    update(totals, total);
+    flush_events();
+    remember(total);
+}";
+        let new_text = "let total = sum(elements);
+report(total);
+update(totals, total);
+flush_events();
+remember(total);
+finish(total);";
+        let mut diff = CommitDiff {
+            files: vec![
+                CommitFile {
+                    path: source.clone(),
+                    old_text: Some(old_text.into()),
+                    new_text: None,
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: destination.clone(),
+                    old_text: None,
+                    new_text: Some(new_text.into()),
+                    is_binary: false,
+                },
+            ],
+            is_shallow_boundary: false,
+        };
+        assert_eq!(
+            moved_file_source(&diff, &destination),
+            Some(source),
+            "find a split file even when its contents were reindented"
+        );
+
+        diff.files.push(CommitFile {
+            path: repo_path("another_module.rs"),
+            old_text: Some(old_text.into()),
+            new_text: None,
+            is_binary: false,
+        });
+        assert_eq!(
+            moved_file_source(&diff, &destination),
+            None,
+            "leave ambiguous moves unresolved"
+        );
+    }
 }
