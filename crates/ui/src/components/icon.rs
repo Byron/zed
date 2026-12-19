@@ -152,7 +152,13 @@ pub struct Icon {
     group_hover_color: Option<Color>,
     size: Rems,
     transformation: Transformation,
-    rotation_period: Option<Duration>,
+    rotation: Option<IconRotation>,
+}
+
+#[derive(Clone, Copy)]
+struct IconRotation {
+    period: Duration,
+    max_fps: Option<f32>,
 }
 
 impl Icon {
@@ -163,7 +169,7 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
+            rotation: None,
         }
     }
 
@@ -183,7 +189,7 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
+            rotation: None,
         }
     }
 
@@ -194,7 +200,7 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
+            rotation: None,
         }
     }
 
@@ -211,6 +217,11 @@ impl Icon {
 
     pub fn size(mut self, size: IconSize) -> Self {
         self.size = size.rems();
+        self
+    }
+
+    pub(crate) fn with_rotation(mut self, period: Duration, max_fps: Option<f32>) -> Self {
+        self.rotation = Some(IconRotation { period, max_fps });
         self
     }
 
@@ -239,9 +250,8 @@ impl Transformable for Icon {
     }
 
     /// Has no effect on icons loaded from raster image files.
-    fn animate_rotation(mut self, period: Duration) -> Self {
-        self.rotation_period = Some(period);
-        self
+    fn animate_rotation(self, period: Duration) -> Self {
+        self.with_rotation(period, None)
     }
 }
 
@@ -262,11 +272,13 @@ impl RenderOnce for Icon {
         let group_hover_color = self.group_hover_color.map(|color| color.color(cx));
 
         svg.with_transformation(self.transformation)
-            .when_some(self.rotation_period, |svg, period| {
-                svg.with_timed_transformation(TimedTransformation::rotation(
-                    period,
-                    self.transformation,
-                ))
+            .when_some(self.rotation, |svg, rotation| {
+                let mut animation =
+                    TimedTransformation::rotation(rotation.period, self.transformation);
+                if let Some(max_fps) = rotation.max_fps {
+                    animation = animation.with_max_fps(max_fps);
+                }
+                svg.with_timed_transformation(animation)
             })
             .size(self.size)
             .flex_none()
