@@ -2904,11 +2904,12 @@ impl GitRepository for RealGitRepository {
         line_ending: LineEnding,
     ) -> BoxFuture<'_, Result<crate::blame::Blame>> {
         let git = self.git_binary_in_worktree();
+        let repository = self.repository.clone();
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                crate::blame::Blame::for_path(&git, &path, &content, line_ending).await
+                crate::blame::Blame::for_path(&git, &repository, &path, &content, line_ending).await
             })
             .boxed()
     }
@@ -2919,11 +2920,12 @@ impl GitRepository for RealGitRepository {
         revision: Oid,
     ) -> BoxFuture<'_, Result<crate::blame::Blame>> {
         let git = self.git_binary_in_worktree();
+        let repository = self.repository.clone();
 
         self.executor
             .spawn(async move {
                 let git = git?;
-                crate::blame::Blame::for_path_at_revision(&git, &path, revision).await
+                crate::blame::Blame::for_path_at_revision(&git, &repository, &path, revision).await
             })
             .boxed()
     }
@@ -7073,6 +7075,62 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_blame_contents(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repository_directory = tempfile::tempdir().expect("create repository directory");
+        git_init_repo(repository_directory.path());
+        git_command(
+            repository_directory.path(),
+            ["config", "core.autocrlf", "false"],
+        );
+        let repository = RealGitRepository::new(
+            &repository_directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("open repository");
+
+        let mut previous = None;
+        for line_ending in [LineEnding::Unix, LineEnding::Windows] {
+            for line_count in [1, 4096] {
+                for trailing_newline in [false, true] {
+                    let mut contents =
+                        format!("committed λ {line_ending:?} {line_count} {trailing_newline}\n")
+                            .repeat(line_count);
+                    if !trailing_newline {
+                        contents.pop();
+                    }
+                    fs::write(
+                        repository_directory.path().join("file"),
+                        contents.replace('\n', line_ending.as_str()),
+                    )
+                    .expect("write committed contents");
+                    git_command(repository_directory.path(), ["add", "file"]);
+                    git_command(repository_directory.path(), ["commit", "-m", "Contents"]);
+                    let committed_sha: Oid =
+                        git_command_output(repository_directory.path(), ["rev-parse", "HEAD"])
+                            .parse()
+                            .expect("parse commit ID");
+
+                    let blame = repository
+                        .blame(repo_path("file"), Rope::from(contents), line_ending)
+                        .await
+                        .expect("blame buffer contents");
+                    assert_eq!(blame.entries.len(), 1);
+                    let entry = blame.entries.first().expect("committed blame entry");
+                    assert_eq!(entry.sha, committed_sha);
+                    assert_eq!(entry.range, 0..line_count as u32);
+                    assert_eq!(entry.previous_sha_and_filename(), previous);
+                    previous = Some((committed_sha, "file"));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_blame_at_revision(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -7093,13 +7151,20 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "First commit"]);
         let first_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
 
-        fs::write(repo_dir.path().join(file_name), "line one\nline two\n").unwrap();
+        let renamed_file = "renamed file";
+        fs::rename(
+            repo_dir.path().join(file_name),
+            repo_dir.path().join(renamed_file),
+        )
+        .expect("rename the historically blamed file");
+        fs::write(repo_dir.path().join(renamed_file), "line one\nline two\n")
+            .expect("edit the file in the rename commit");
         git_command(repo_dir.path(), ["add", "-A"]);
         git_command(repo_dir.path(), ["commit", "-m", "Second commit"]);
         let second_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
 
         let blame_at_head = repo
-            .blame_at_revision(repo_path(file_name), second_sha.parse().unwrap())
+            .blame_at_revision(repo_path(renamed_file), second_sha.parse().unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -7120,7 +7185,7 @@ mod tests {
                 (
                     second_sha.clone(),
                     1..2,
-                    file_name.to_owned(),
+                    renamed_file.to_owned(),
                     Some(format!("{first_sha} {file_name}"))
                 ),
             ]

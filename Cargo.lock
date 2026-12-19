@@ -7349,6 +7349,7 @@ version = "0.91.0"
 dependencies = [
  "gix-actor",
  "gix-attributes",
+ "gix-blame",
  "gix-command",
  "gix-commitgraph",
  "gix-config",
@@ -7367,6 +7368,7 @@ dependencies = [
  "gix-index",
  "gix-lock",
  "gix-macros",
+ "gix-mailmap",
  "gix-note",
  "gix-notify",
  "gix-object",
@@ -7428,6 +7430,21 @@ name = "gix-bitmap"
 version = "0.6.2"
 dependencies = [
  "gix-error",
+]
+
+[[package]]
+name = "gix-blame"
+version = "0.21.0"
+dependencies = [
+ "gix-date",
+ "gix-diff",
+ "gix-error",
+ "gix-hash",
+ "gix-object",
+ "gix-revision",
+ "gix-trace",
+ "gix-worktree",
+ "smallvec",
 ]
 
 [[package]]
@@ -7719,6 +7736,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "gix-mailmap"
+version = "0.36.2"
+dependencies = [
+ "bstr",
+ "gix-actor",
+ "gix-date",
+ "gix-error",
+ "gix-utils",
 ]
 
 [[package]]
