@@ -387,30 +387,17 @@ impl Editor {
     }
 
     pub fn active_git_blame_entry(&self, cx: &mut App) -> Option<BlameEntry> {
-        if !self.show_git_blame_inline
-            || self.newest_selection_head_on_empty_line(cx)
-            || !self.has_blame_entries(cx)
-        {
+        if !self.show_git_blame_inline || self.newest_selection_head_on_empty_line(cx) {
             return None;
         }
 
         let blame = self.blame.as_ref()?;
-        let snapshot = self.display_snapshot(cx);
-        let cursor = self.selections.newest::<Point>(&snapshot).head();
-        let (buffer, point) = snapshot.buffer_snapshot().point_to_buffer_point(cursor)?;
+        let row = self.blame_row_at_cursor(cx)?;
 
         blame
             .update(cx, |blame, cx| {
-                blame
-                    .blame_for_rows(
-                        &[RowInfo {
-                            buffer_id: Some(buffer.remote_id()),
-                            buffer_row: Some(point.row),
-                            ..Default::default()
-                        }],
-                        cx,
-                    )
-                    .next()
+                blame.request_buffers(row.buffer_id, cx);
+                blame.blame_for_rows(&[row], cx).next()
             })
             .flatten()
             .map(|(_, entry)| entry)
@@ -439,7 +426,7 @@ impl Editor {
     ) {
         self.show_git_blame_gutter = !self.show_git_blame_gutter;
 
-        if self.show_git_blame_gutter && !self.has_blame_entries(cx) {
+        if self.show_git_blame_gutter && self.blame.is_none() {
             self.start_git_blame(true, window, cx);
         }
 
@@ -464,6 +451,7 @@ impl Editor {
     /// Returns `true` if the popover was visible and was hidden, `false`
     /// otherwise.
     pub fn hide_blame_popover(&mut self, ignore_timeout: bool, cx: &mut Context<Self>) -> bool {
+        self.pending_blame_hover_observation.take();
         self.inline_blame_popover_show_task.take();
 
         if let Some(state) = &mut self.inline_blame_popover {
@@ -801,54 +789,52 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let just_started = self.blame.is_none();
-        if just_started {
+        if self.blame.is_none() {
             self.start_git_blame(true, window, cx);
         }
         let Some(blame) = self.blame.as_ref() else {
             return;
         };
-
-        if just_started && !blame.read(cx).has_generated_entries() {
-            let subscription = cx.observe_in(blame, window, |editor, blame, window, cx| {
-                if blame.read(cx).has_generated_entries() {
-                    editor.pending_blame_hover_observation.take();
-                    editor.show_blame_hover_popover(window, cx);
-                }
+        let Some(row) = self.blame_row_at_cursor(cx) else {
+            return;
+        };
+        let Some(buffer_id) = row.buffer_id else {
+            return;
+        };
+        let ready = blame.update(cx, |blame, cx| {
+            blame.request_buffers([buffer_id], cx);
+            blame.has_processed_buffer(buffer_id)
+        });
+        if !ready {
+            let subscription = cx.observe_in(blame, window, |editor, _, window, cx| {
+                editor.pending_blame_hover_observation.take();
+                editor.blame_hover(&BlameHover, window, cx);
             });
             self.pending_blame_hover_observation = Some(subscription);
             return;
         }
 
-        self.show_blame_hover_popover(window, cx);
+        self.pending_blame_hover_observation.take();
+        self.show_blame_hover_popover(row, window, cx);
     }
 
-    fn show_blame_hover_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = self.snapshot(window, cx);
-        let cursor = self
-            .selections
-            .newest::<Point>(&snapshot.display_snapshot)
-            .head();
-        let Some((buffer, point)) = snapshot.buffer_snapshot().point_to_buffer_point(cursor) else {
-            return;
-        };
-
+    fn show_blame_hover_popover(
+        &mut self,
+        row: RowInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(blame) = self.blame.as_ref() else {
             return;
         };
-
-        let row_info = RowInfo {
-            buffer_id: Some(buffer.remote_id()),
-            buffer_row: Some(point.row),
-            ..Default::default()
-        };
         let Some((buffer, blame_entry)) = blame
-            .update(cx, |blame, cx| blame.blame_for_rows(&[row_info], cx).next())
+            .update(cx, |blame, cx| blame.blame_for_rows(&[row], cx).next())
             .flatten()
         else {
             return;
         };
 
+        let snapshot = self.snapshot(window, cx);
         let anchor = self.selections.newest_anchor().head();
         let position = self.to_pixel_point(anchor, &snapshot, window, cx);
         if let (Some(position), Some(last_bounds)) = (position, self.last_bounds) {
@@ -1962,8 +1948,8 @@ impl Editor {
         }
     }
 
-    pub(super) fn render_git_blame_gutter(&self, cx: &App) -> bool {
-        !self.mode().is_minimap() && self.show_git_blame_gutter && self.has_blame_entries(cx)
+    pub(super) fn render_git_blame_gutter(&self) -> bool {
+        !self.mode().is_minimap() && self.show_git_blame_gutter && self.blame.is_some()
     }
 
     pub(super) fn render_git_blame_inline(&self, window: &Window, cx: &App) -> bool {
@@ -1972,7 +1958,7 @@ impl Editor {
             && self.show_git_blame_inline
             && (self.focus_handle.is_focused(window) || self.inline_blame_popover.is_some())
             && !self.newest_selection_head_on_empty_line(cx)
-            && self.has_blame_entries(cx)
+            && self.blame.is_some()
     }
 
     pub(super) fn start_inline_blame_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2138,11 +2124,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .blame
-            .as_ref()
-            .is_some_and(|blame| blame.read(cx).is_static())
-        {
+        if self.blame.is_some() {
             return;
         }
         if let Some(project) = self.project() {
@@ -2352,9 +2334,15 @@ impl Editor {
         );
     }
 
-    fn has_blame_entries(&self, cx: &App) -> bool {
-        self.blame()
-            .is_some_and(|blame| blame.read(cx).has_generated_entries())
+    fn blame_row_at_cursor(&self, cx: &mut App) -> Option<RowInfo> {
+        let snapshot = self.display_snapshot(cx);
+        let cursor = self.selections.newest::<Point>(&snapshot).head();
+        let (buffer, point) = snapshot.buffer_snapshot().point_to_buffer_point(cursor)?;
+        Some(RowInfo {
+            buffer_id: Some(buffer.remote_id()),
+            buffer_row: Some(point.row),
+            ..Default::default()
+        })
     }
 
     fn newest_selection_head_on_empty_line(&self, cx: &App) -> bool {

@@ -1,6 +1,6 @@
 use crate::Editor;
-use anyhow::{Context as _, Result};
-use collections::HashMap;
+use anyhow::Result;
+use collections::{HashMap, HashSet};
 
 use git::{
     GitHostingProviderRegistry, Oid,
@@ -12,7 +12,6 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Hsla, Pixels, ScrollHandle, SharedString,
     Subscription, Task, TextStyle, WeakEntity, Window,
 };
-use itertools::Itertools;
 use language::{Bias, Buffer, BufferSnapshot, Edit};
 use markdown::Markdown;
 use multi_buffer::{MultiBuffer, RowInfo};
@@ -75,10 +74,7 @@ struct GitBlameBuffer {
 
 /// Determines where the blame data comes from and whether it is kept up to date.
 enum GitBlameKind {
-    /// Blame of the working copy of every buffer in the multibuffer, computed
-    /// through the project's git state and regenerated on edits, saves, and
-    /// repository changes. The repository is resolved per buffer through the
-    /// project.
+    /// Blame of the working copy, computed per buffer on demand through the project.
     Live,
     /// Precomputed per-buffer blames at a fixed revision, created via
     /// [`GitBlame::new_static`]. They are never regenerated. The annotated
@@ -97,9 +93,9 @@ pub struct GitBlame {
     project: Entity<Project>,
     multi_buffer: WeakEntity<MultiBuffer>,
     buffers: HashMap<BufferId, GitBlameBuffer>,
-    task: Task<Result<()>>,
+    requested_buffers: HashSet<BufferId>,
+    task: Option<(BufferId, Task<Result<()>>)>,
     focused: bool,
-    changed_while_blurred: bool,
     user_triggered: bool,
     regenerate_on_edit_task: Task<Result<()>>,
     _regenerate_subscriptions: Vec<Subscription>,
@@ -249,7 +245,7 @@ impl GitBlame {
             |git_blame, multi_buffer, event, cx| match event {
                 multi_buffer::Event::DirtyChanged => {
                     if !multi_buffer.read(cx).is_dirty(cx) {
-                        git_blame.generate(cx);
+                        git_blame.invalidate(cx);
                     }
                 }
                 multi_buffer::Event::BufferRangesUpdated { .. }
@@ -275,7 +271,7 @@ impl GitBlame {
                         .any(|(_, entry_id, _)| project_entry_id == Some(*entry_id))
                     {
                         log::debug!("Updated buffers. Regenerating blame data...",);
-                        git_blame.generate(cx);
+                        git_blame.invalidate(cx);
                     }
                 }
             }
@@ -284,23 +280,23 @@ impl GitBlame {
         let git_store = project.read(cx).git_store().clone();
         let git_store_subscription =
             cx.subscribe(&git_store, move |this, _, event, cx| match event {
-                GitStoreEvent::RepositoryUpdated(_, _, _)
+                GitStoreEvent::RepositoryUpdated(_, _)
                 | GitStoreEvent::RepositoryAdded
                 | GitStoreEvent::RepositoryRemoved(_) => {
                     log::debug!("Status of git repositories updated. Regenerating blame data...",);
-                    this.generate(cx);
+                    this.invalidate(cx);
                 }
                 _ => {}
             });
 
-        let mut this = Self {
+        Self {
             project,
             multi_buffer: multi_buffer.downgrade(),
             buffers: HashMap::default(),
+            requested_buffers: HashSet::default(),
             user_triggered,
             focused,
-            changed_while_blurred: false,
-            task: Task::ready(Ok(())),
+            task: None,
             regenerate_on_edit_task: Task::ready(Ok(())),
             _regenerate_subscriptions: vec![
                 multi_buffer_subscription,
@@ -308,9 +304,7 @@ impl GitBlame {
                 git_store_subscription,
             ],
             kind: GitBlameKind::Live,
-        };
-        this.generate(cx);
-        this
+        }
     }
 
     pub fn new_static(
@@ -351,9 +345,9 @@ impl GitBlame {
             project,
             multi_buffer: multi_buffer.downgrade(),
             buffers,
-            task: Task::ready(Ok(())),
+            requested_buffers: HashSet::default(),
+            task: None,
             focused: true,
-            changed_while_blurred: false,
             user_triggered: true,
             regenerate_on_edit_task: Task::ready(Ok(())),
             _regenerate_subscriptions: Vec::new(),
@@ -391,6 +385,15 @@ impl GitBlame {
 
     pub fn has_generated_entries(&self) -> bool {
         !self.buffers.is_empty()
+    }
+
+    pub(super) fn has_processed_buffer(&self, buffer: BufferId) -> bool {
+        self.is_static()
+            || self.requested_buffers.contains(&buffer)
+                && self
+                    .task
+                    .as_ref()
+                    .is_none_or(|(pending, _)| *pending != buffer)
     }
 
     pub fn details_for_entry(
@@ -464,10 +467,7 @@ impl GitBlame {
             return;
         }
         self.focused = true;
-        if self.changed_while_blurred {
-            self.changed_while_blurred = false;
-            self.generate(cx);
-        }
+        cx.notify();
     }
 
     fn sync_all(&mut self, cx: &mut App) {
@@ -616,166 +616,110 @@ impl GitBlame {
         }
     }
 
-    #[ztracing::instrument(skip_all)]
-    fn generate(&mut self, cx: &mut Context<Self>) {
-        if self.is_static() {
+    pub(crate) fn request_buffers(
+        &mut self,
+        buffer_ids: impl IntoIterator<Item = BufferId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_static() || !self.focused || self.task.is_some() {
             return;
         }
-        if !self.focused {
-            self.changed_while_blurred = true;
+        let Some(multi_buffer) = self.multi_buffer.upgrade() else {
             return;
-        }
-        let buffers_to_blame = self
-            .multi_buffer
-            .update(cx, |multi_buffer, cx| {
-                let snapshot = multi_buffer.snapshot(cx);
-                snapshot
-                    .all_buffer_ids()
-                    .filter_map(|id| Some(multi_buffer.buffer(id)?.downgrade()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let project = self.project.downgrade();
+        };
+        let Some((buffer_id, buffer)) = buffer_ids
+            .into_iter()
+            .filter(|id| !self.requested_buffers.contains(id))
+            .find_map(|id| Some((id, multi_buffer.read(cx).buffer(id)?)))
+        else {
+            return;
+        };
+        self.requested_buffers.insert(buffer_id);
 
-        self.task = cx.spawn(async move |this, cx| {
-            let mut all_results = Vec::new();
-            let mut all_errors = Vec::new();
+        let buffer_snapshot = buffer.read(cx).snapshot();
+        let buffer_edits = buffer.update(cx, |buffer, _| buffer.subscribe());
+        let repository = self.repository(cx, buffer_id);
+        let remote_url = repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).default_remote_url());
+        let blame = if repository.is_some() {
+            self.project
+                .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+        } else {
+            Task::ready(Ok(None))
+        };
+        let provider_registry = GitHostingProviderRegistry::default_global(cx);
 
-            for buffers in buffers_to_blame.chunks(4) {
-                let span = ztracing::debug_span!("for each chunk of buffers");
-                let _enter = span.enter();
-                let blame = cx.update(|cx| {
-                    buffers
-                        .iter()
-                        .map(|buffer| {
-                            let buffer = buffer.upgrade().context("buffer was dropped")?;
-                            let project = project.upgrade().context("project was dropped")?;
-                            let id = buffer.read(cx).remote_id();
-                            let snapshot = buffer.read(cx).snapshot();
-                            let buffer_edits = buffer.update(cx, |buffer, _| buffer.subscribe());
-
-                            let repository = project
-                                .read(cx)
-                                .git_store()
-                                .read(cx)
-                                .repository_and_path_for_buffer_id(id, cx);
-
-                            let remote_url = repository
-                                .as_ref()
-                                .and_then(|(repo, _)| repo.read(cx).default_remote_url());
-
-                            let blame_buffer = if repository.is_some() {
-                                project.update(cx, |project, cx| {
-                                    project.blame_buffer(&buffer, None, cx)
-                                })
-                            } else {
-                                Task::ready(Ok(None))
-                            };
-
-                            Ok(async move {
-                                (id, snapshot, buffer_edits, blame_buffer.await, remote_url)
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })?;
-                let provider_registry =
-                    cx.update(|cx| GitHostingProviderRegistry::default_global(cx));
-                let (results, errors) = cx
-                    .background_spawn({
-                        async move {
-                            let blame = futures::future::join_all(blame).await;
-                            let mut res = vec![];
-                            let mut errors = vec![];
-                            for (id, snapshot, buffer_edits, blame, remote_url) in blame {
-                                match blame {
-                                    Ok(Some(Blame {
-                                        entries,
-                                        messages,
-                                        tag_names,
-                                    })) => {
-                                        let entries = build_blame_entry_sum_tree(
-                                            entries,
-                                            snapshot.max_point().row,
-                                        );
-                                        let (commit_details, commit_tag_names) =
-                                            parse_commit_details(
-                                                messages,
-                                                tag_names,
-                                                remote_url.as_deref(),
-                                                &provider_registry,
-                                            );
-                                        res.push((
-                                            id,
-                                            snapshot,
-                                            buffer_edits,
-                                            Some(entries),
-                                            commit_details,
-                                            commit_tag_names,
-                                        ));
-                                    }
-                                    Ok(None) => res.push((
-                                        id,
-                                        snapshot,
-                                        buffer_edits,
-                                        None,
-                                        Default::default(),
-                                        Default::default(),
-                                    )),
-                                    Err(e) => errors.push(e),
-                                }
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    blame.await.map(|blame| {
+                        blame.map(|blame| {
+                            let entries = build_blame_entry_sum_tree(
+                                blame.entries,
+                                buffer_snapshot.max_point().row,
+                            );
+                            let (commit_details, commit_tag_names) = parse_commit_details(
+                                blame.messages,
+                                blame.tag_names,
+                                remote_url.as_deref(),
+                                &provider_registry,
+                            );
+                            GitBlameBuffer {
+                                entries,
+                                buffer_snapshot,
+                                buffer_edits,
+                                commit_details,
+                                commit_tag_names,
                             }
-                            (res, errors)
-                        }
+                        })
                     })
-                    .await;
-                all_results.extend(results);
-                all_errors.extend(errors)
-            }
+                })
+                .await;
 
             this.update(cx, |this, cx| {
-                this.buffers.clear();
-                for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names) in
-                    all_results
-                {
-                    let Some(entries) = entries else {
-                        continue;
-                    };
-                    this.buffers.insert(
-                        id,
-                        GitBlameBuffer {
-                            buffer_edits,
-                            buffer_snapshot: snapshot,
-                            entries,
-                            commit_details,
-                            commit_tag_names,
-                        },
-                    );
+                this.task = None;
+                if this.requested_buffers.contains(&buffer_id) {
+                    this.buffers.remove(&buffer_id);
+                    match result {
+                        Ok(Some(blame)) => {
+                            this.buffers.insert(buffer_id, blame);
+                        }
+                        Ok(None) => {}
+                        Err(error) if this.user_triggered => {
+                            log::error!("failed to get git blame data: {error:#}");
+                            this.project.update(cx, |_, cx| {
+                                cx.emit(project::Event::Toast {
+                                    notification_id: "git-blame".into(),
+                                    message: format!("{error:#}"),
+                                    link: None,
+                                });
+                            });
+                        }
+                        Err(error) => {
+                            log::debug!("failed to get git blame data: {error:#}");
+                        }
+                    }
                 }
                 cx.notify();
-                if !all_errors.is_empty() {
-                    this.project.update(cx, |_, cx| {
-                        let all_errors = all_errors
-                            .into_iter()
-                            .map(|e| format!("{e:#}"))
-                            .dedup()
-                            .collect::<Vec<_>>();
-                        let all_errors = all_errors.join(", ");
-                        if this.user_triggered {
-                            log::error!("failed to get git blame data: {all_errors}");
-                            cx.emit(project::Event::Toast {
-                                notification_id: "git-blame".into(),
-                                message: all_errors,
-                                link: None,
-                            });
-                        } else {
-                            // If we weren't triggered by a user, we just log errors in the background, instead of sending
-                            // notifications.
-                            log::debug!("failed to get git blame data: {all_errors}");
-                        }
-                    })
-                }
             })
         });
+        self.task = Some((buffer_id, task));
+    }
+
+    fn invalidate(&mut self, cx: &mut Context<Self>) {
+        if self.requested_buffers.is_empty() {
+            return;
+        }
+        // Let any running blame finish before starting another request.
+        self.requested_buffers.clear();
+        if let Some(multi_buffer) = self.multi_buffer.upgrade() {
+            self.buffers
+                .retain(|id, _| multi_buffer.read(cx).buffer(*id).is_some());
+        }
+        if self.focused {
+            cx.notify();
+        }
     }
 
     fn regenerate_on_edit(&mut self, cx: &mut Context<Self>) {
@@ -786,7 +730,7 @@ impl GitBlame {
                 .await;
 
             this.update(cx, |this, cx| {
-                this.generate(cx);
+                this.invalidate(cx);
             })
         });
     }
@@ -949,9 +893,6 @@ mod tests {
         )
         .await;
 
-        // Creating a GitBlame without a corresponding blame state
-        // will result in an error.
-
         let project = Project::test(fs, ["/my-repo".as_ref()], cx).await;
         let buffer = project
             .update(cx, |project, cx| {
@@ -959,19 +900,31 @@ mod tests {
             })
             .await
             .unwrap();
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
         let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
 
         let blame = cx.new(|cx| GitBlame::new(buffer.clone(), project.clone(), true, true, cx));
+        cx.executor().run_until_parked();
+        let toast = Arc::new(Mutex::new(None));
+        let _subscription = project.update(cx, |_, cx| {
+            let toast = toast.clone();
+            cx.subscribe(&project, move |_, _, event: &project::Event, _| {
+                if matches!(event, project::Event::Toast { .. }) {
+                    *toast.lock().expect("toast mutex poisoned") = Some(event.clone());
+                }
+            })
+        });
+        blame.update(cx, |blame, cx| blame.request_buffers([buffer_id], cx));
+        cx.executor().run_until_parked();
 
-        let event = project.next_event(cx).await;
         assert_eq!(
-            event,
-            project::Event::Toast {
+            *toast.lock().expect("toast mutex poisoned"),
+            Some(project::Event::Toast {
                 notification_id: "git-blame".into(),
                 message: "Failed to blame \"file.txt\": failed to get blame for \"file.txt\""
                     .to_string(),
                 link: None
-            }
+            })
         );
 
         blame.update(cx, |blame, cx| {
@@ -1036,6 +989,7 @@ mod tests {
 
         let blame = cx.new(|cx| GitBlame::new(buffer.clone(), project.clone(), true, true, cx));
 
+        blame.update(cx, |blame, cx| blame.request_buffers([buffer_id], cx));
         cx.executor().run_until_parked();
 
         assert!(events.lock().expect("events mutex poisoned").is_empty());
@@ -1078,27 +1032,37 @@ mod tests {
                     EEE Line 5 - Modified 1
                     FFF Line 6 - Modified 2
                 "#
-                .unindent()
+                .unindent(),
+                "other.txt": "Other line\n",
             }),
         )
         .await;
 
         fs.set_blame_for_repo(
             Path::new("/my-repo/.git"),
-            vec![(
-                repo_path("file.txt"),
-                Blame {
-                    entries: vec![
-                        blame_entry("1b1b1b", 0..1),
-                        blame_entry("0d0d0d", 1..2),
-                        blame_entry("3a3a3a", 2..3),
-                        blame_entry("3a3a3a", 5..6),
-                        blame_entry("0d0d0d", 6..7),
-                        blame_entry("3a3a3a", 7..8),
-                    ],
-                    ..Default::default()
-                },
-            )],
+            vec![
+                (
+                    repo_path("file.txt"),
+                    Blame {
+                        entries: vec![
+                            blame_entry("1b1b1b", 0..1),
+                            blame_entry("0d0d0d", 1..2),
+                            blame_entry("3a3a3a", 2..3),
+                            blame_entry("3a3a3a", 5..6),
+                            blame_entry("0d0d0d", 6..7),
+                            blame_entry("3a3a3a", 7..8),
+                        ],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    repo_path("other.txt"),
+                    Blame {
+                        entries: vec![blame_entry("4a4a4a", 0..1)],
+                        ..Default::default()
+                    },
+                ),
+            ],
         );
         let project = Project::test(fs, ["/my-repo".as_ref()], cx).await;
         let buffer = project
@@ -1108,13 +1072,33 @@ mod tests {
             .await
             .unwrap();
         let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
-        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let other = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/my-repo/other.txt", cx)
+            })
+            .await
+            .expect("open second buffer");
+        let other_id = other.read_with(cx, |buffer, _| buffer.remote_id());
+        let multi_buffer = cx.new(|cx| {
+            let mut multi_buffer = MultiBuffer::new(Capability::ReadWrite);
+            for buffer in [buffer, other] {
+                let end = buffer.read(cx).max_point();
+                multi_buffer.set_excerpts_for_buffer(buffer, [Point::zero()..end], 0, cx);
+            }
+            multi_buffer
+        });
+        let git_blame = cx.new(|cx| GitBlame::new(multi_buffer.clone(), project, false, true, cx));
 
-        let git_blame = cx.new(|cx| GitBlame::new(buffer.clone(), project, false, true, cx));
-
+        cx.executor().run_until_parked();
+        git_blame.update(cx, |blame, cx| {
+            assert!(!blame.has_generated_entries());
+            blame.request_buffers([buffer_id], cx);
+            blame.request_buffers([other_id], cx);
+        });
         cx.executor().run_until_parked();
 
         git_blame.update(cx, |blame, cx| {
+            assert!(!blame.has_processed_buffer(other_id));
             // All lines
             pretty_assertions::assert_eq!(
                 blame
@@ -1177,6 +1161,17 @@ mod tests {
                     )
                     .collect::<Vec<_>>(),
                 vec![Some((buffer_id, blame_entry("0d0d0d", 1..2))), None, None]
+            );
+            blame.request_buffers([buffer_id, other_id], cx);
+        });
+        cx.executor().run_until_parked();
+        git_blame.update(cx, |blame, cx| {
+            assert_blame_rows(
+                blame,
+                other_id,
+                0..1,
+                vec![Some(blame_entry("4a4a4a", 0..1))],
+                cx,
             );
         });
     }
@@ -1375,6 +1370,8 @@ mod tests {
         let git_blame = cx.new(|cx| GitBlame::new(buffer.clone(), project, false, true, cx));
 
         cx.executor().run_until_parked();
+        git_blame.update(cx, |blame, cx| blame.request_buffers([buffer_id], cx));
+        cx.executor().run_until_parked();
 
         git_blame.update(cx, |blame, cx| {
             // Sanity check before edits: make sure that we get the same blame entry for all
@@ -1539,9 +1536,15 @@ mod tests {
             .unwrap();
         let mbuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
 
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
         let git_blame = cx.new(|cx| GitBlame::new(mbuffer.clone(), project, false, true, cx));
         cx.executor().run_until_parked();
-        git_blame.update(cx, |blame, cx| blame.check_invariants(cx));
+        git_blame.update(cx, |blame, cx| blame.request_buffers([buffer_id], cx));
+        cx.executor().run_until_parked();
+        git_blame.update(cx, |blame, cx| {
+            assert!(blame.has_generated_entries());
+            blame.check_invariants(cx);
+        });
 
         for _ in 0..operations {
             match rng.random_range(0..100) {

@@ -25,6 +25,7 @@ async-trait.workspace = true
 collections.workspace = true
 futures.workspace = true
 git.workspace = true
+gix-notify.workspace = true
 gpui.workspace = true
 ignore.workspace = true
 libc.workspace = true
@@ -42,7 +43,7 @@ telemetry.workspace = true
 tempfile.workspace = true
 text.workspace = true
 util.workspace = true
-notify = "9.0.0-rc.4"
+notify = "9.0.0"
 trash = { git = "https://github.com/zed-industries/trash-rs", rev = "41c6c800d884a89351f3b8856d12894cccee261d" }
 
 [target.'cfg(unix)'.dependencies]

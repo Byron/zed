@@ -3124,17 +3124,12 @@ impl Editor {
 
     pub fn snapshot(&self, window: &Window, cx: &mut App) -> EditorSnapshot {
         let git_blame_gutter_max_author_length = self
-            .render_git_blame_gutter(cx)
-            .then(|| {
-                if let Some(blame) = self.blame.as_ref() {
-                    let max_author_length =
-                        blame.update(cx, |blame, cx| blame.max_author_length(cx));
-                    Some(max_author_length)
-                } else {
-                    None
-                }
+            .blame
+            .as_ref()
+            .filter(|blame| {
+                self.render_git_blame_gutter() && blame.read(cx).has_generated_entries()
             })
-            .flatten();
+            .map(|blame| blame.update(cx, |blame, cx| blame.max_author_length(cx)));
 
         let display_snapshot = self.display_map.update(cx, |map, cx| map.snapshot(cx));
 

@@ -6,7 +6,7 @@ use slotmap::{KeyData, SlotMap};
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
-use util::maybe;
+use util::{ResultExt as _, maybe};
 
 use anyhow::{Context as _, Result};
 use futures::stream::iter;
@@ -202,6 +202,18 @@ pub trait Fs: Send + Sync {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     );
+
+    /// Preserve file invalidations even before the file exists, without treating a missing directory as a file.
+    async fn watch_file(
+        &self,
+        path: &Path,
+        latency: Duration,
+    ) -> (
+        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        Arc<dyn Watcher>,
+    ) {
+        self.watch(path, latency).await
+    }
 
     fn open_repo(
         &self,
@@ -514,6 +526,7 @@ pub struct RealFs {
     this: std::sync::Weak<Self>,
     bundled_git_binary_path: Option<PathBuf>,
     executor: BackgroundExecutor,
+    watch_pool: gix_notify::WatchPool,
     native_watcher: Arc<fs_watcher::OsWatcher>,
     poll_watcher: Arc<fs_watcher::OsWatcher>,
     next_job_id: Arc<AtomicUsize>,
@@ -623,23 +636,98 @@ const FILE_LOCK_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 impl RealFs {
     pub fn new(git_binary_path: Option<PathBuf>, executor: BackgroundExecutor) -> Arc<Self> {
+        let watch_pool = gix_notify::WatchPool::new(gix_notify::Options {
+            backend: fs_watcher::watcher_backend(),
+            poll_interval: fs_watcher::poll_interval(),
+            ..Default::default()
+        })
+        .map_err(anyhow::Error::from)
+        .log_err()
+        .unwrap_or_default();
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             bundled_git_binary_path: git_binary_path,
-            native_watcher: fs_watcher::OsWatcher::new(
+            native_watcher: fs_watcher::OsWatcher::shared(
                 fs_watcher::OsWatcherKind::Native,
                 executor.clone(),
+                watch_pool.clone(),
             ),
-            poll_watcher: fs_watcher::OsWatcher::new(
+            poll_watcher: fs_watcher::OsWatcher::shared(
                 fs_watcher::OsWatcherKind::Poll,
                 executor.clone(),
+                watch_pool.clone(),
             ),
+            watch_pool,
             executor,
             next_job_id: Arc::new(AtomicUsize::new(0)),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Arc::new(Mutex::new(SlotMap::with_key())),
             is_case_sensitive: Default::default(),
         })
+    }
+
+    async fn watch_path(
+        &self,
+        path: &Path,
+        latency: Duration,
+        is_file: bool,
+    ) -> (
+        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        Arc<dyn Watcher>,
+    ) {
+        let this = self
+            .this
+            .upgrade()
+            .expect("RealFs is only constructed inside an Arc");
+        let (events, watcher) = fs_watcher::watch(
+            this,
+            self.native_watcher.clone(),
+            self.poll_watcher.clone(),
+            self.executor.clone(),
+            path,
+            latency,
+        )
+        .await;
+        if !is_file {
+            return (events, watcher);
+        }
+        let path = path.to_owned();
+        let mut existed = path.try_exists().log_err().unwrap_or(true);
+        let events = events.map(move |mut events| {
+            let mut invalidation = None;
+            events.retain(|event| {
+                if event.path == path {
+                    if invalidation != Some(PathEventKind::Rescan) {
+                        invalidation = Some(event.kind.unwrap_or(PathEventKind::Changed));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(hint) = invalidation {
+                // Coalesced native events can outlive an atomic replacement or deletion.
+                let kind = match path.try_exists().log_err() {
+                    Some(exists) => {
+                        let kind = match (existed, exists) {
+                            (false, true) => PathEventKind::Created,
+                            (true, false) => PathEventKind::Removed,
+                            _ if hint == PathEventKind::Rescan => PathEventKind::Rescan,
+                            _ => PathEventKind::Changed,
+                        };
+                        existed = exists;
+                        kind
+                    }
+                    None => PathEventKind::Rescan,
+                };
+                events.push(PathEvent {
+                    path: path.clone(),
+                    kind: Some(kind),
+                });
+            }
+            events
+        });
+        (Box::pin(events), watcher)
     }
 
     async fn open_lock_file(&self, path: &Path) -> Result<Arc<std::fs::File>> {
@@ -1356,19 +1444,18 @@ impl Fs for RealFs {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     ) {
-        let this = self
-            .this
-            .upgrade()
-            .expect("RealFs is only constructed inside an Arc");
-        fs_watcher::watch(
-            this,
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-            self.executor.clone(),
-            path,
-            latency,
-        )
-        .await
+        self.watch_path(path, latency, path.is_file()).await
+    }
+
+    async fn watch_file(
+        &self,
+        path: &Path,
+        latency: Duration,
+    ) -> (
+        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        Arc<dyn Watcher>,
+    ) {
+        self.watch_path(path, latency, true).await
     }
 
     fn open_repo(
@@ -1376,12 +1463,14 @@ impl Fs for RealFs {
         dotgit_path: &Path,
         system_git_binary_path: Option<&Path>,
     ) -> Result<Arc<dyn GitRepository>> {
-        Ok(Arc::new(RealGitRepository::new(
+        let repository = RealGitRepository::new(
             dotgit_path,
             self.bundled_git_binary_path.clone(),
             system_git_binary_path.map(|path| path.to_path_buf()),
             self.executor.clone(),
-        )?))
+        )?
+        .with_watch_pool(self.watch_pool.clone());
+        Ok(Arc::new(repository))
     }
 
     async fn git_init(

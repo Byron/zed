@@ -2216,6 +2216,7 @@ impl EditorElement {
 
         let (buffer_id, entry) = blame
             .update(cx, |blame, cx| {
+                blame.request_buffers(row_info.buffer_row.and(row_info.buffer_id), cx);
                 blame.blame_for_rows(&[*row_info], cx).next()
             })
             .flatten()?;
@@ -2375,16 +2376,19 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Vec<AnyElement>> {
-        if !self
-            .editor
-            .update(cx, |editor, cx| editor.render_git_blame_gutter(cx))
-        {
+        if !self.editor.read(cx).render_git_blame_gutter() {
             return None;
         }
 
         let blame = self.editor.read(cx).blame.clone()?;
         let workspace = self.editor.read(cx).workspace()?;
         let blamed_rows: Vec<_> = blame.update(cx, |blame, cx| {
+            blame.request_buffers(
+                buffer_rows
+                    .iter()
+                    .filter_map(|row| row.buffer_row.and(row.buffer_id)),
+                cx,
+            );
             blame.blame_for_rows(buffer_rows, cx).collect()
         });
 
@@ -12980,6 +12984,10 @@ mod tests {
                 .clone()
                 .update(cx, |blame, cx| blame.focus(cx))
         });
+        let style = cx.update(|_, cx| editor.update(cx, |editor, cx| editor.style(cx).clone()));
+        cx.draw(Default::default(), size(px(226.), px(500.)), |_, _| {
+            EditorElement::new(&editor, style.clone())
+        });
         cx.executor().run_until_parked();
 
         // Ensure the blame entry actually loaded, so a broken setup can't let this
@@ -13005,8 +13013,6 @@ mod tests {
             });
             assert!(entry.is_some(), "blame entry should be available");
         });
-
-        let style = cx.update(|_, cx| editor.update(cx, |editor, cx| editor.style(cx).clone()));
 
         // Default `Inline` location: the long line plus the reserved inline blame
         // width push the horizontal scroll range past the viewport.

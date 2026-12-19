@@ -4,8 +4,9 @@ use crate::repository::{GitBinary, RepoPath};
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use futures::{AsyncWriteExt, TryFutureExt, try_join};
+use gix::bstr::ByteSlice as _;
 use serde::{Deserialize, Serialize};
-use smol::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use smol::io::{AsyncBufReadExt, AsyncReadExt, BufReader, BufWriter};
 use std::ops::Range;
 use text::{LineEnding, Rope};
 use time::OffsetDateTime;
@@ -23,20 +24,43 @@ pub struct Blame {
 impl Blame {
     pub(crate) async fn for_path(
         git: &GitBinary,
+        repository: &gix::ThreadSafeRepository,
         path: &RepoPath,
         content: &Rope,
         line_ending: LineEnding,
     ) -> Result<Self> {
-        let entries = run_git_blame(git, path, BlameSource::Contents(content, line_ending)).await?;
-        Self::with_commit_details(git, entries).await
+        Self::for_source(
+            git,
+            repository,
+            path,
+            BlameSource::Contents(content, line_ending),
+        )
+        .await
     }
 
     pub(crate) async fn for_path_at_revision(
         git: &GitBinary,
+        repository: &gix::ThreadSafeRepository,
         path: &RepoPath,
         revision: Oid,
     ) -> Result<Self> {
-        let entries = run_git_blame(git, path, BlameSource::Revision(revision)).await?;
+        Self::for_source(git, repository, path, BlameSource::Revision(revision)).await
+    }
+
+    async fn for_source(
+        git: &GitBinary,
+        repository: &gix::ThreadSafeRepository,
+        path: &RepoPath,
+        source: BlameSource<'_>,
+    ) -> Result<Self> {
+        let entries = match gitoxide_blame(repository.to_thread_local(), path, source) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => run_git_blame(git, path, source).await?,
+            Err(error) => {
+                log::debug!("Gitoxide blame failed for {path:?}: {error:#}");
+                run_git_blame(git, path, source).await?
+            }
+        };
         Self::with_commit_details(git, entries).await
     }
 
@@ -79,6 +103,133 @@ const BLAME_PARSE_YIELD_INTERVAL: usize = 512;
 enum BlameSource<'a> {
     Contents(&'a Rope, LineEnding),
     Revision(Oid),
+}
+
+fn gitoxide_blame(
+    mut repository: gix::Repository,
+    path: &RepoPath,
+    source: BlameSource<'_>,
+) -> Result<Option<Vec<BlameEntry>>> {
+    repository.reload()?;
+    let config = repository.config_snapshot();
+    let has_textconv = config
+        .plumbing()
+        .sections_by_name("diff")
+        .into_iter()
+        .flatten()
+        .any(|section| section.value("textconv").is_some());
+    // shortcut: Gitoxide ignores blame.ignoreRevsFile and uses raw blobs for historical diffs.
+    // Keep the CLI for these configurations until Gitoxide can preserve their attribution.
+    if has_textconv || config.string("blame.ignoreRevsFile").is_some() {
+        return Ok(None);
+    }
+    let show_root = config.try_boolean("blame.showRoot")?.unwrap_or(false);
+    let has_filters = config.plumbing().sections_by_name("filter").is_some();
+
+    repository.object_cache_size_if_unset(8 * 1024 * 1024);
+    let start = match source {
+        BlameSource::Contents(contents, line_ending) => {
+            let Some(head) = repository.head()?.id() else {
+                return Ok(Some(Vec::new()));
+            };
+            let (mut pipeline, index) = repository.filter_pipeline(None)?;
+            if has_filters {
+                let mut attributes = repository.attributes_only(
+                    &index,
+                    gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                )?;
+                let mut matches = attributes.selected_attribute_matches(["filter"]);
+                attributes
+                    .at_path(path.as_std_path(), None)?
+                    .matching_attributes(&mut matches);
+                if matches.iter_selected().any(|matched| {
+                    matches!(matched.assignment.state, gix::attrs::StateRef::Value(_))
+                }) {
+                    return Ok(None);
+                }
+            }
+            let mut bytes = Vec::with_capacity(contents.len());
+            for chunk in text::chunks_with_line_ending(contents, line_ending) {
+                bytes.extend_from_slice(chunk.as_bytes());
+            }
+            let mut converted = Vec::new();
+            let mut filtered =
+                pipeline.convert_to_git(bytes.as_slice(), path.as_std_path(), &index)?;
+            std::io::Read::read_to_end(&mut filtered, &mut converted)?;
+            gix::blame::Start::Contents {
+                first_suspect: head.detach(),
+                contents: converted.into(),
+            }
+        }
+        BlameSource::Revision(revision) => {
+            gix::blame::Start::Commit(gix::ObjectId::try_from(revision.as_bytes())?)
+        }
+    };
+
+    let file_path = path.as_unix_str().as_bytes().as_bstr();
+    let outcome = repository.blame_file(
+        file_path,
+        start,
+        gix::repository::blame_file::Options {
+            rewrites: Some(Default::default()),
+            ..Default::default()
+        },
+    )?;
+    let mut metadata = HashMap::default();
+    let shallow_commits = repository.shallow_commits()?;
+    let mailmap = repository.open_mailmap();
+    let mut entries = Vec::with_capacity(outcome.entries.len());
+    for entry in &outcome.entries {
+        if entry.commit_id.is_null() {
+            continue;
+        }
+        let filename = entry
+            .source_file_name
+            .as_ref()
+            .map_or(file_path, |name| name.as_bstr());
+        let key = (entry.commit_id, filename);
+        let metadata = match metadata.entry(key) {
+            collections::hash_map::Entry::Occupied(metadata) => metadata.into_mut(),
+            collections::hash_map::Entry::Vacant(metadata) => {
+                let commit = repository.find_commit(entry.commit_id)?;
+                let decoded = commit.decode()?;
+                let author = decoded.author()?.trim();
+                let committer = decoded.committer()?.trim();
+                let mapped_author = mailmap.resolve_cow(author);
+                let mapped_committer = mailmap.resolve_cow(committer);
+                let shallow = shallow_commits
+                    .as_ref()
+                    .is_some_and(|commits| commits.iter().any(|commit| *commit == entry.commit_id));
+                let previous = outcome.previous_revision(entry).map(|previous| {
+                    format!("{} {}", previous.commit_id, previous.path.to_str_lossy())
+                });
+                metadata.insert(BlameEntry {
+                    sha: Oid::from_bytes(entry.commit_id.as_bytes())?,
+                    range: 0..0,
+                    original_line_number: 0,
+                    author: Some(mapped_author.name.to_str_lossy().into_owned()),
+                    author_mail: Some(format!("<{}>", mapped_author.email.to_str_lossy())),
+                    author_time: Some(author.seconds()),
+                    author_tz: author.time.split_whitespace().nth(1).map(str::to_owned),
+                    committer_name: Some(mapped_committer.name.to_str_lossy().into_owned()),
+                    committer_email: Some(format!("<{}>", mapped_committer.email.to_str_lossy())),
+                    committer_time: Some(committer.seconds()),
+                    committer_tz: committer.time.split_whitespace().nth(1).map(str::to_owned),
+                    summary: Some(commit.message()?.summary().to_str_lossy().into_owned()),
+                    previous,
+                    filename: filename.to_str_lossy().into_owned(),
+                    boundary: !show_root && (decoded.parents.is_empty() || shallow),
+                })
+            }
+        };
+        let start = entry.start_in_blamed_file;
+        entries.push(BlameEntry {
+            range: start..start + entry.len.get(),
+            original_line_number: entry.start_in_source_file + 1,
+            ..metadata.clone()
+        });
+    }
+    Ok(Some(entries))
 }
 
 async fn run_git_blame(
@@ -125,7 +276,8 @@ async fn run_git_blame(
 
     let write_stdin = async move {
         if let BlameSource::Contents(contents, line_ending) = source {
-            let mut stdin = stdin.context("failed to get pipe to stdin of git blame command")?;
+            let mut stdin =
+                BufWriter::new(stdin.context("failed to get pipe to stdin of git blame command")?);
             for chunk in text::chunks_with_line_ending(contents, line_ending) {
                 stdin.write_all(chunk.as_bytes()).await?;
             }
@@ -502,7 +654,49 @@ mod tests {
 
     use crate::blame::GitBlameParser;
 
-    use super::{BlameEntry, unquote_git_path};
+    use super::{BlameEntry, BlameSource, Oid, RepoPath, gitoxide_blame, unquote_git_path};
+
+    #[test]
+    fn gitoxide_blame_keeps_previous_revision_after_complete_rewrite() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        gix::init(directory.path())?;
+        let repository = gix::open_opts(directory.path(), gix::open::Options::isolated())?;
+        let signature = gix::actor::SignatureRef {
+            name: "Test".into(),
+            email: "test@zed.dev".into(),
+            time: "1 +0000",
+        };
+        let commit = |contents: &str, parent: Option<gix::ObjectId>| -> anyhow::Result<_> {
+            let tree = repository
+                .edit_tree(repository.object_hash().empty_tree())?
+                .upsert(
+                    "file",
+                    gix::object::tree::EntryKind::Blob,
+                    repository.write_blob(contents)?,
+                )?
+                .write()?;
+            Ok(repository
+                .commit_as(signature, signature, "HEAD", contents, tree, parent)?
+                .detach())
+        };
+        let first = commit("original\n", None)?;
+        let second = commit("replacement\n", Some(first))?;
+
+        let entries = gitoxide_blame(
+            repository,
+            &RepoPath::new("file")?,
+            BlameSource::Revision(Oid::from_bytes(second.as_bytes())?),
+        )?
+        .expect("a complete rewrite should not require git blame");
+        let [entry] = entries.as_slice() else {
+            anyhow::bail!("expected a single blame entry");
+        };
+        assert_eq!(
+            entry.previous_sha_and_filename(),
+            Some((Oid::from_bytes(first.as_bytes())?, "file"))
+        );
+        Ok(())
+    }
 
     fn parse_git_blame(output: &str) -> anyhow::Result<Vec<BlameEntry>> {
         let mut parser = GitBlameParser::new();

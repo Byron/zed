@@ -1179,7 +1179,7 @@ impl WorktreePickerDelegate {
                 |picker, _, event: &GitStoreEvent, window, cx| {
                     if matches!(
                         event,
-                        GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged, _)
+                        GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged)
                             | GitStoreEvent::RepositoryAdded
                             | GitStoreEvent::RepositoryRemoved(_)
                     ) {
