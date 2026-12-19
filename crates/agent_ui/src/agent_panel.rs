@@ -76,8 +76,8 @@ use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
-    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, Subscription,
-    Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
+    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, ScrollHandle,
+    Subscription, Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
@@ -94,12 +94,14 @@ use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
+    PopoverMenuHandle, ProjectEmptyState, Tab, TabBar, TabPosition, Tooltip, prelude::*,
+    utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    ActivateItem, ActivateNextItem, ActivatePreviousItem, CollaboratorId, DraggedSelection,
+    DraggedTab, MultiWorkspace, PathList, SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom,
+    ToolbarItemView, Workspace, WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
@@ -454,6 +456,10 @@ struct SerializedAgentPanel {
     last_active_terminal_id: Option<String>,
     #[serde(default)]
     new_draft_thread_id: Option<ThreadId>,
+    #[serde(default)]
+    hidden_thread_tabs: HashSet<ThreadId>,
+    #[serde(default)]
+    thread_tab_titles: HashMap<ThreadId, SharedString>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1238,6 +1244,12 @@ pub struct AgentPanel {
     last_created_entry_kind: AgentPanelEntryKind,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
+    thread_tab_scroll: ScrollHandle,
+    thread_tabs: Vec<(ThreadId, SharedString)>,
+    hidden_thread_tabs: HashSet<ThreadId>,
+    thread_tab_titles: HashMap<ThreadId, SharedString>,
+    thread_tab_editor: Option<(ThreadId, Entity<Editor>, Subscription)>,
+    active_thread_tab: Option<usize>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -1331,6 +1343,8 @@ impl AgentPanel {
             .as_ref()
             .map(|draft| draft.read(cx).thread_id);
 
+        let hidden_thread_tabs = self.hidden_thread_tabs.clone();
+        let thread_tab_titles = self.thread_tab_titles.clone();
         let kvp = KeyValueStore::global(cx);
         self.pending_serialization = Some(cx.background_spawn(async move {
             save_serialized_panel(
@@ -1341,6 +1355,8 @@ impl AgentPanel {
                     last_active_thread,
                     last_active_terminal_id,
                     new_draft_thread_id,
+                    hidden_thread_tabs,
+                    thread_tab_titles,
                 },
                 kvp,
             )
@@ -1498,6 +1514,8 @@ impl AgentPanel {
 
                     if let Some(serialized_panel) = &serialized_panel {
                         panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
+                        panel.hidden_thread_tabs = serialized_panel.hidden_thread_tabs.clone();
+                        panel.thread_tab_titles = serialized_panel.thread_tab_titles.clone();
                     } else if let Some(entry_kind) = global_last_created_entry_kind {
                         panel.last_created_entry_kind = entry_kind;
                     }
@@ -1619,21 +1637,36 @@ impl AgentPanel {
                 | project::Event::WorktreePathsChanged { .. } => {
                     this.ensure_native_agent_connection(cx);
                     this.update_thread_work_dirs(cx);
+                    this.update_thread_tabs(cx);
                     this.persist_all_terminal_metadata(cx);
                     cx.notify();
                 }
                 _ => {}
             });
 
-        let _thread_metadata_store_subscription = cx.subscribe(
-            &ThreadMetadataStore::global(cx),
-            |this, _store, event, cx| {
+        let metadata_store = ThreadMetadataStore::global(cx);
+        cx.observe(&metadata_store, |this, store, cx| {
+            let store = store.read(cx);
+            if store.is_loaded() {
+                let previous_count = this.thread_tab_titles.len() + this.hidden_thread_tabs.len();
+                this.thread_tab_titles
+                    .retain(|id, _| store.entry(*id).is_some());
+                this.hidden_thread_tabs
+                    .retain(|id| store.entry(*id).is_some());
+                if this.thread_tab_titles.len() + this.hidden_thread_tabs.len() != previous_count {
+                    this.serialize(cx);
+                }
+            }
+            this.update_thread_tabs(cx);
+        })
+        .detach();
+        let _thread_metadata_store_subscription =
+            cx.subscribe(&metadata_store, |this, _store, event, cx| {
                 let ThreadMetadataStoreEvent::ThreadArchived(thread_id) = event;
                 if this.remove_retained_thread(thread_id).is_some() {
                     cx.notify();
                 }
-            },
-        );
+            });
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
@@ -1659,6 +1692,12 @@ impl AgentPanel {
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
+            thread_tab_scroll: ScrollHandle::new(),
+            thread_tabs: Vec::new(),
+            hidden_thread_tabs: HashSet::default(),
+            thread_tab_titles: HashMap::default(),
+            thread_tab_editor: None,
+            active_thread_tab: None,
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
@@ -4334,7 +4373,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let subscription = if let Some(acp_thread) = conversation_view.read(cx).root_thread(cx) {
-            let subscription = cx.subscribe(&acp_thread, |this, acp_thread, event, cx| {
+            let cleanup = cx.subscribe(&acp_thread, |this, acp_thread, event, cx| {
                 if matches!(
                     event,
                     AcpThreadEvent::StatusChanged
@@ -4346,12 +4385,21 @@ impl AgentPanel {
                     this.cleanup_retained_threads(cx);
                 }
             });
-            subscription
+            let mut status = conversation_view.read(cx).root_thread_status(cx);
+            let status_changes = cx.observe(&conversation_view, move |_, view, cx| {
+                let new_status = view.read(cx).root_thread_status(cx);
+                if new_status != status {
+                    status = new_status;
+                    cx.notify();
+                }
+            });
+            Subscription::join(cleanup, status_changes)
         } else {
             cx.observe(&conversation_view, move |this, conversation_view, cx| {
                 if conversation_view.read(cx).root_thread(cx).is_some() {
                     this.observe_retained_thread(thread_id, conversation_view, cx);
                 }
+                cx.notify();
             })
         };
         self.retained_thread_subscriptions
@@ -4363,7 +4411,7 @@ impl AgentPanel {
         self.retained_threads.remove(thread_id)
     }
 
-    fn cleanup_retained_threads(&mut self, cx: &App) {
+    fn cleanup_retained_threads(&mut self, cx: &mut Context<Self>) {
         let mut potential_removals = self
             .retained_threads
             .iter()
@@ -4391,6 +4439,9 @@ impl AgentPanel {
             .collect::<Vec<_>>();
         for id in to_remove {
             self.remove_retained_thread(&id);
+        }
+        if n > 0 {
+            cx.notify();
         }
     }
 
@@ -4478,6 +4529,7 @@ impl AgentPanel {
                 None
             }
         };
+        self.update_thread_tabs(cx);
         self.serialize(cx);
     }
 
@@ -6694,11 +6746,253 @@ impl AgentPanel {
         }
     }
 
-    fn key_context(&self, cx: &App) -> KeyContext {
+    fn activate_thread_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(id, _)) = self.thread_tabs.get(index) else {
+            return;
+        };
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let Some(thread) = store.entry(id).filter(|thread| !thread.archived) else {
+            return;
+        };
+        self.load_agent_thread(
+            Agent::from(thread.agent_id.clone()),
+            id,
+            Some(thread.folder_paths().clone()),
+            thread.title.clone(),
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    }
+
+    fn edit_thread_tab(
+        &mut self,
+        id: ThreadId,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| Editor::single_line(window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_text(label, window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        let blur = cx.on_blur(&editor.focus_handle(cx), window, |panel, _, cx| {
+            panel.thread_tab_editor = None;
+            cx.notify();
+        });
+        self.thread_tab_editor = Some((id, editor, blur));
+        cx.notify();
+    }
+
+    fn confirm_thread_tab_title(
+        &mut self,
+        _: &menu::Confirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, editor, _)) = self.thread_tab_editor.take() else {
+            return;
+        };
+        let text = editor.read(cx).text(cx);
+        let title = text.trim();
+        if title.is_empty() {
+            self.thread_tab_titles.remove(&id);
+        } else {
+            self.thread_tab_titles.insert(id, title.into());
+        }
+        self.serialize(cx);
+        self.activation_focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn hide_thread_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(id, _)) = self.thread_tabs.get(index) else {
+            return;
+        };
+        self.hidden_thread_tabs.insert(id);
+        if self.active_thread_tab == Some(index) {
+            let neighbor = if index + 1 < self.thread_tabs.len() {
+                index + 1
+            } else {
+                index.saturating_sub(1)
+            };
+            self.activate_thread_tab(neighbor, window, cx);
+        } else {
+            self.update_thread_tabs(cx);
+            self.serialize(cx);
+        }
+    }
+
+    fn update_thread_tabs(&mut self, cx: &mut Context<Self>) {
+        let Some(active_id) = self.active_thread_id(cx) else {
+            self.thread_tabs.clear();
+            self.active_thread_tab = None;
+            return;
+        };
+        self.hidden_thread_tabs.remove(&active_id);
+        let project = self.project.read(cx);
+        let paths = project.worktree_paths(cx);
+        let tabs = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entries_for_path(
+                paths.folder_path_list(),
+                project.remote_connection_options(cx),
+            )
+            .filter(|thread| !self.hidden_thread_tabs.contains(&thread.thread_id))
+            .sorted_by_key(|thread| thread.created_at.unwrap_or(thread.updated_at))
+            .filter_map(|thread| {
+                let title = if thread.is_draft() {
+                    crate::draft_prompt_store::draft_label(Some(self), thread.thread_id, cx)
+                        .or_else(|| {
+                            (thread.thread_id == active_id).then(|| thread.display_title())
+                        })?
+                } else {
+                    thread.display_title()
+                };
+                Some((thread.thread_id, title))
+            })
+            .collect_vec();
+        let active_index = tabs.iter().position(|(id, _)| *id == active_id);
+        if self.thread_tabs != tabs || self.active_thread_tab != active_index {
+            if let Some(index) = active_index {
+                self.thread_tab_scroll.scroll_to_item(index);
+            }
+            self.active_thread_tab = active_index;
+            self.thread_tabs = tabs;
+            cx.notify();
+        }
+    }
+
+    fn with_thread_tabs(&self, panel: Div, cx: &Context<Self>) -> Div {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("AgentPanel");
-        key_context
+        let count = self.thread_tabs.len();
+        let Some(active_index) = self.active_thread_tab.filter(|_| count > 1) else {
+            return panel.key_context(key_context);
+        };
+        key_context.add("AgentThreadTabs");
+
+        let mut tab_bar = TabBar::new("thread-tabs").track_scroll(&self.thread_tab_scroll);
+        for (index, (id, title)) in self.thread_tabs.iter().enumerate() {
+            let id = *id;
+            let status = self
+                .conversation_view_for_id(&id, cx)
+                .map(|view| view.read(cx).root_thread_status(cx))
+                .unwrap_or_default();
+            let tab = Tab::new(("thread", index))
+                .position(if index == 0 {
+                    TabPosition::First
+                } else if index + 1 == count {
+                    TabPosition::Last
+                } else {
+                    TabPosition::Middle(index.cmp(&active_index))
+                })
+                .toggle_state(index == active_index)
+                .when_some(status.indicator(), |tab, (icon, label)| {
+                    tab.start_slot(
+                        div()
+                            .id("thread-status")
+                            .debug_selector(|| format!("thread-tab-{index}-{status:?}"))
+                            .role(gpui::accesskit::Role::Image)
+                            .aria_label(label)
+                            .tooltip(Tooltip::text(label))
+                            .child(icon),
+                    )
+                })
+                .end_slot(
+                    IconButton::new("hide-thread-tab", IconName::Close)
+                        .visible_on_hover("")
+                        .shape(ui::IconButtonShape::Square)
+                        .size(ButtonSize::None)
+                        .icon_color(Color::Muted)
+                        .icon_size(IconSize::Small)
+                        .aria_label("Hide Thread Tab")
+                        .tooltip(Tooltip::text("Hide Thread Tab"))
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            panel.hide_thread_tab(index, window, cx);
+                        })),
+                );
+            let tab = if let Some((editing_id, editor, _)) = &self.thread_tab_editor
+                && *editing_id == id
+            {
+                tab.child(
+                    div()
+                        .w_40()
+                        .child(editor.clone())
+                        .on_action(cx.listener(Self::confirm_thread_tab_title))
+                        .on_action(cx.listener(
+                            |panel, _: &editor::actions::Cancel, window, cx| {
+                                panel.activation_focus_handle(cx).focus(window, cx);
+                            },
+                        )),
+                )
+            } else {
+                let label = self
+                    .thread_tab_titles
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| thread_tab_slug(title).into());
+                tab.child(
+                    div().max_w_48().child(
+                        Label::new(label.clone())
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate(),
+                    ),
+                )
+                .tooltip(Tooltip::text(title.clone()))
+                .on_click(cx.listener(
+                    move |panel, event: &gpui::ClickEvent, window, cx| {
+                        if event.click_count() == 2 {
+                            panel.thread_tab_scroll.scroll_to_item(index);
+                            panel.edit_thread_tab(id, &label, window, cx);
+                        } else {
+                            panel.activate_thread_tab(index, window, cx);
+                        }
+                    },
+                ))
+            };
+            tab_bar = tab_bar.child(tab);
+        }
+        panel
+            .key_context(key_context)
+            .on_action(cx.listener(|panel, action: &ActivateItem, window, cx| {
+                panel.activate_thread_tab(action.0, window, cx);
+            }))
+            .on_action(
+                cx.listener(|panel, action: &ActivatePreviousItem, window, cx| {
+                    if let Some(index) = panel.active_thread_tab {
+                        if index > 0 {
+                            panel.activate_thread_tab(index - 1, window, cx);
+                        } else if action.wrap_around {
+                            panel.activate_thread_tab(panel.thread_tabs.len() - 1, window, cx);
+                        }
+                    }
+                }),
+            )
+            .on_action(cx.listener(|panel, action: &ActivateNextItem, window, cx| {
+                if let Some(index) = panel.active_thread_tab {
+                    if index + 1 < panel.thread_tabs.len() {
+                        panel.activate_thread_tab(index + 1, window, cx);
+                    } else if action.wrap_around {
+                        panel.activate_thread_tab(0, window, cx);
+                    }
+                }
+            }))
+            .child(tab_bar)
     }
+}
+
+fn thread_tab_slug(title: &str) -> String {
+    let words = title
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .join(" ");
+    util::truncate_and_trailoff(if words.is_empty() { title } else { &words }, 24).to_lowercase()
 }
 
 impl Render for AgentPanel {
@@ -6713,7 +7007,6 @@ impl Render for AgentPanel {
         // - Scrolling in all views works as expected
         // - Files can be dropped into the panel
         let content = v_flex()
-            .key_context(self.key_context(cx))
             .relative()
             .size_full()
             .justify_between()
@@ -6796,7 +7089,8 @@ impl Render for AgentPanel {
                         .child(self.render_drag_target(cx))
                 }
             })
-            .children(self.render_trial_end_upsell(window, cx));
+            .children(self.render_trial_end_upsell(window, cx))
+            .map(|panel| self.with_thread_tabs(panel, cx));
 
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
@@ -7609,6 +7903,12 @@ mod tests {
         send_message(&panel_a, cx);
 
         let agent_type_a = panel_a.read_with(cx, |panel, _cx| panel.selected_agent.clone());
+        let thread_id = active_thread_id(&panel_a, cx);
+        panel_a.update(cx, |panel, _| {
+            panel
+                .thread_tab_titles
+                .insert(thread_id, "Custom label".into());
+        });
 
         // Set up workspace B: ClaudeCode, no active thread.
         let panel_b = workspace_b.update_in(cx, |workspace, window, cx| {
@@ -7663,6 +7963,10 @@ mod tests {
 
         // Workspace A should restore its thread and agent type
         loaded_a.read_with(cx, |panel, _cx| {
+            assert_eq!(
+                panel.thread_tab_titles.get(&thread_id),
+                Some(&SharedString::from("Custom label"))
+            );
             assert_eq!(
                 panel.selected_agent, agent_type_a,
                 "workspace A agent type should be restored"
@@ -11639,6 +11943,331 @@ mod tests {
                 .find(|terminal| terminal.id == first_terminal_id)
                 .expect("first terminal should remain in the panel");
             assert!(!first_terminal.has_notification);
+        });
+    }
+
+    #[test]
+    fn test_thread_tabs_shorten_titles() {
+        assert_eq!(
+            thread_tab_slug("Fix: missing-file errors in Zed"),
+            "fix missing file"
+        );
+        assert_eq!(thread_tab_slug("Résumé — 日本語"), "résumé 日本語");
+        assert_eq!(thread_tab_slug("🦀"), "🦀");
+    }
+
+    #[gpui::test]
+    async fn test_thread_tabs_follow_worktree_and_pane_shortcuts(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let first = active_thread_id(&panel, &cx);
+        assert!(cx.debug_bounds("TAB-thread-0").is_none());
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let second = active_thread_id(&panel, &cx);
+        let first_tab = cx.debug_bounds("TAB-thread-0").expect("first thread tab");
+        cx.simulate_click(first_tab.center(), Modifiers::default());
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        cx.dispatch_action(ActivatePreviousItem { wrap_around: false });
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        for (path, previous, next) in [
+            (
+                "keymaps/default-macos.json",
+                "alt-cmd-left",
+                "alt-cmd-right",
+            ),
+            ("keymaps/default-linux.json", "ctrl-pageup", "ctrl-pagedown"),
+            (
+                "keymaps/default-windows.json",
+                "ctrl-pageup",
+                "ctrl-pagedown",
+            ),
+        ] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                let bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)
+                    .expect("default keymap");
+                cx.bind_keys(bindings);
+            });
+            cx.simulate_keystrokes(previous);
+            assert_eq!(active_thread_id(&panel, &cx), second, "{path}");
+            cx.simulate_keystrokes(next);
+            assert_eq!(active_thread_id(&panel, &cx), first, "{path}");
+        }
+
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let draft = active_thread_id(&panel, &cx);
+        crate::test_support::type_draft_prompt(&panel, "Unsent question", &mut cx);
+        cx.dispatch_action(ActivatePreviousItem::default());
+        assert_eq!(active_thread_id(&panel, &cx), second);
+        cx.dispatch_action(ActivateNextItem::default());
+        assert_eq!(active_thread_id(&panel, &cx), draft);
+        assert_eq!(
+            panel
+                .read_with(&cx, |panel, cx| panel.editor_text(draft, cx))
+                .as_deref(),
+            Some("Unsent question")
+        );
+        cx.dispatch_action(ActivateNextItem::default());
+        assert_eq!(active_thread_id(&panel, &cx), first);
+
+        let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        store.update(&mut cx, |store, cx| store.archive(draft, None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-thread-1").is_some());
+        assert!(cx.debug_bounds("TAB-thread-2").is_none());
+        store.update(&mut cx, |store, cx| {
+            let linked = WorktreePaths::from_path_lists(
+                PathList::new(&[PathBuf::from("/project")]),
+                PathList::new(&[PathBuf::from("/linked")]),
+            )
+            .expect("linked worktree paths");
+            store.update_worktree_paths(&[second], linked, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("TAB-thread-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_numbered_thread_tabs(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )
+            .expect("default keymap");
+            cx.bind_keys(bindings);
+        });
+        let mut threads = Vec::new();
+        for _ in 1..=9 {
+            open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+            send_message(&panel, &mut cx);
+            threads.push(active_thread_id(&panel, &cx));
+        }
+        for (number, thread) in (1..=9).zip(threads) {
+            cx.simulate_keystrokes(&format!("cmd-{number}"));
+            assert_eq!(active_thread_id(&panel, &cx), thread, "cmd-{number}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_thread_tabs_track_background_activity(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        open_thread_with_custom_connection(
+            &panel,
+            StubAgentConnection::new()
+                .with_agent_id("reporting-agent".into())
+                .with_receipt_submissions(true),
+            &mut cx,
+        );
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_agent_thread(cx).expect("thread")
+        });
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("assistant message");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("thread-tab-0-Running").is_some());
+        assert!(cx.debug_bounds("thread-tab-1-Running").is_none());
+
+        let update = |state, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| thread.update_session_state(state, cx))
+                .expect("reported state");
+            cx.run_until_parked();
+        };
+        update(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            &mut cx,
+        );
+        assert!(cx.debug_bounds("thread-tab-1-Running").is_some());
+        cx.dispatch_action(ActivatePreviousItem::default());
+        update(
+            acp_v2::StateUpdate::RequiresAction(acp_v2::RequiresActionStateUpdate::new()),
+            &mut cx,
+        );
+        assert!(
+            cx.debug_bounds("thread-tab-1-WaitingForConfirmation")
+                .is_some()
+        );
+        update(
+            acp_v2::StateUpdate::Unknown(acp_v2::UnknownStateUpdate::new()),
+            &mut cx,
+        );
+        assert!(cx.debug_bounds("thread-tab-1-Unconfirmed").is_some());
+        update(
+            acp_v2::StateUpdate::Idle(
+                acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Refusal),
+            ),
+            &mut cx,
+        );
+        assert!(cx.debug_bounds("thread-tab-1-Error").is_some());
+        update(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            &mut cx,
+        );
+        update(
+            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+            &mut cx,
+        );
+        assert!(cx.debug_bounds("thread-tab-1-Running").is_none());
+        assert!(cx.debug_bounds("thread-tab-1-Error").is_none());
+        assert!(cx.debug_bounds("thread-tab-0-Running").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_rename_thread_tabs(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )
+            .expect("default keymap");
+            cx.bind_keys(bindings);
+        });
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let first = active_thread_id(&panel, &cx);
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+
+        let edit_first_tab = |cx: &mut VisualTestContext| {
+            let position = cx.debug_bounds("TAB-thread-0").expect("first tab").center();
+            cx.simulate_click(position, Modifiers::default());
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                modifiers: Modifiers::default(),
+                button: gpui::MouseButton::Left,
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position,
+                modifiers: Modifiers::default(),
+                button: gpui::MouseButton::Left,
+                click_count: 2,
+            });
+        };
+        for (input, key) in [("API review", "enter"), ("Discard this", "escape")] {
+            edit_first_tab(&mut cx);
+            cx.simulate_input(input);
+            cx.simulate_keystrokes(key);
+            panel.read_with(&cx, |panel, _| {
+                assert!(panel.thread_tab_editor.is_none());
+                assert_eq!(
+                    panel.thread_tab_titles.get(&first),
+                    Some(&SharedString::from("API review"))
+                );
+            });
+        }
+        edit_first_tab(&mut cx);
+        panel.read_with(&cx, |panel, cx| {
+            let (_, editor, _) = panel.thread_tab_editor.as_ref().expect("renaming tab");
+            assert_eq!(editor.read(cx).text(cx), "API review");
+        });
+        cx.simulate_keystrokes("backspace enter");
+        panel.read_with(&cx, |panel, _| assert!(panel.thread_tab_titles.is_empty()));
+
+        edit_first_tab(&mut cx);
+        cx.simulate_input("Temporary");
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(first, cx));
+        });
+        panel.read_with(&cx, |panel, _| assert!(panel.thread_tab_titles.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn test_hide_thread_tabs_and_reopen_from_sidebar(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.clone());
+        let workspace_id = workspace
+            .update(&mut cx, |workspace, _| {
+                workspace.set_random_database_id();
+                workspace.database_id().expect("workspace id")
+            })
+            .expect("open workspace");
+        panel.update(&mut cx, |panel, _| panel.workspace_id = Some(workspace_id));
+        let open_thread = |cx: &mut VisualTestContext| {
+            open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+            send_message(&panel, cx);
+            active_thread_id(&panel, cx)
+        };
+        let first = open_thread(&mut cx);
+        let second = open_thread(&mut cx);
+        let third = open_thread(&mut cx);
+
+        let hide_last_tab = |selector, cx: &mut VisualTestContext| {
+            let tab = cx.debug_bounds(selector).expect("last tab");
+            cx.simulate_mouse_move(tab.center(), None, Modifiers::default());
+            let button = cx.debug_bounds("ICON-Close").expect("hide tab button");
+            assert!(tab.contains(&button.center()));
+            cx.simulate_click(button.center(), Modifiers::default());
+        };
+        hide_last_tab("TAB-thread-2", &mut cx);
+        assert_eq!(active_thread_id(&panel, &cx), second);
+        cx.dispatch_action(ActivateNextItem::default());
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        hide_last_tab("TAB-thread-1", &mut cx);
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        assert!(cx.debug_bounds("TAB-thread-0").is_none());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let saved = read_serialized_panel(workspace_id, &KeyValueStore::global(cx))
+                .expect("saved panel");
+            assert_eq!(
+                saved.hidden_thread_tabs,
+                [second, third].into_iter().collect()
+            );
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            for id in [second, third] {
+                assert!(!store.entry(id).expect("hidden thread").archived);
+            }
+            panel.load_agent_thread(
+                panel.selected_agent(cx),
+                third,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), third);
+        assert!(cx.debug_bounds("TAB-thread-1").is_some());
+        assert!(cx.debug_bounds("TAB-thread-2").is_none());
+        cx.dispatch_action(ActivatePreviousItem::default());
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        cx.run_until_parked();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored = AgentPanel::load(workspace, async_cx)
+            .await
+            .expect("restored panel");
+        restored.read_with(&cx, |panel, _| {
+            assert_eq!(
+                panel.thread_tabs.iter().map(|(id, _)| *id).collect_vec(),
+                [first, third]
+            );
         });
     }
 

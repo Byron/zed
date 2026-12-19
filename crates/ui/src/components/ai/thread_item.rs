@@ -1,4 +1,4 @@
-use crate::{CommonAnimationExt, DiffStat, GradientFade, HighlightedLabel, Tooltip, prelude::*};
+use crate::{DiffStat, GradientFade, HighlightedLabel, Tooltip, prelude::*};
 
 use gpui::{
     Animation, AnimationExt, ClickEvent, Hsla, MouseButton, SharedString,
@@ -15,6 +15,39 @@ pub enum AgentThreadStatus {
     Running,
     WaitingForConfirmation,
     Error,
+}
+
+impl AgentThreadStatus {
+    pub fn indicator(self) -> Option<(Icon, &'static str)> {
+        match self {
+            Self::Completed => None,
+            Self::Running => Some((
+                Icon::new(IconName::LoadCircle)
+                    .size(IconSize::Small)
+                    .color(Color::Muted)
+                    .with_rotation(Duration::from_secs(2), Some(20.0)),
+                "Running",
+            )),
+            Self::WaitingForConfirmation => Some((
+                Icon::new(IconName::Warning)
+                    .size(IconSize::XSmall)
+                    .color(Color::Warning),
+                "Waiting for Input",
+            )),
+            Self::Unconfirmed => Some((
+                Icon::new(IconName::Info)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+                "Activity Unconfirmed",
+            )),
+            Self::Error => Some((
+                Icon::new(IconName::Close)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
+                "Thread Error",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -323,48 +356,17 @@ impl RenderOnce for ThreadItem {
                 .into_any_element()
         };
 
-        let status_icon = if self.status == AgentThreadStatus::Error {
-            Some(
-                Icon::new(IconName::Close)
-                    .size(IconSize::Small)
-                    .color(Color::Error),
-            )
-        } else if self.status == AgentThreadStatus::WaitingForConfirmation {
-            Some(
-                Icon::new(IconName::Warning)
-                    .size(IconSize::XSmall)
-                    .color(Color::Warning),
-            )
-        } else if self.status == AgentThreadStatus::Unconfirmed {
-            Some(
-                Icon::new(IconName::Info)
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
+        let icon = if let Some((icon, _)) = self.status.indicator() {
+            icon.into_any_element()
         } else if self.notified {
-            Some(
-                Icon::new(IconName::Circle)
-                    .size(IconSize::Small)
-                    .color(Color::Accent),
-            )
-        } else {
-            None
-        };
-
-        let icon = if self.status == AgentThreadStatus::Running {
-            icon_container()
-                .child(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2),
-                )
+            Icon::new(IconName::Circle)
+                .size(IconSize::Small)
+                .color(Color::Accent)
                 .into_any_element()
-        } else if let Some(status_icon) = status_icon {
-            icon_container().child(status_icon).into_any_element()
         } else {
-            icon_container().child(agent_icon).into_any_element()
+            agent_icon
         };
+        let icon = icon_container().child(icon).into_any_element();
 
         let highlight_positions = self.highlight_positions;
 

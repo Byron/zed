@@ -59,10 +59,10 @@ use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
 use ui::{
-    Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
-    DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
-    KeyBinding, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, WithScrollbar, prelude::*,
-    right_click_menu,
+    AgentThreadStatus, Callout, CircularProgress, CommonAnimationExt, ContextMenu,
+    ContextMenuEntry, CopyButton, DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor,
+    IconDecoration, IconDecorationKind, KeyBinding, PopoverMenu, PopoverMenuHandle, TintColor,
+    Tooltip, WithScrollbar, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, defer,
@@ -909,15 +909,40 @@ impl ConversationView {
             .pending_tool_call(&session_id, cx)
     }
 
+    pub fn root_thread_status(&self, cx: &App) -> AgentThreadStatus {
+        let Some(thread) = self.root_thread(cx) else {
+            return match self.server_state {
+                ServerState::Loading { .. } => AgentThreadStatus::Running,
+                ServerState::LoadError { .. } => AgentThreadStatus::Error,
+                ServerState::Connected(_) => AgentThreadStatus::Completed,
+            };
+        };
+        let thread = thread.read(cx);
+        if self.root_thread_is_waiting_for_input(cx) {
+            AgentThreadStatus::WaitingForConfirmation
+        } else if thread.had_error() {
+            AgentThreadStatus::Error
+        } else {
+            match thread.status() {
+                ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
+                ThreadStatus::Generating => AgentThreadStatus::Running,
+                ThreadStatus::Idle => AgentThreadStatus::Completed,
+            }
+        }
+    }
+
     pub fn root_thread_is_waiting_for_input(&self, cx: &App) -> bool {
         let Some(root_thread) = self.root_thread_view() else {
             return false;
         };
-        let root_session_id = root_thread.read(cx).thread.read(cx).session_id().clone();
+        let thread = root_thread.read(cx).thread.read(cx);
+        if thread.foreground_activity() == ForegroundActivity::RequiresAction {
+            return true;
+        }
         self.as_connected().is_some_and(|connected| {
             let conversation = connected.conversation.read(cx);
             conversation
-                .pending_tool_call(&root_session_id, cx)
+                .pending_permission_request(thread.session_id(), cx)
                 .is_some()
                 || !conversation.elicitation_requests.is_empty()
         })
