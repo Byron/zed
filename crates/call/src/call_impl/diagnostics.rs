@@ -235,7 +235,15 @@ impl Serialize for ConnectionQualityDTO {
     }
 }
 
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        not(feature = "webrtc"),
+        all(target_os = "windows", target_env = "gnu"),
+        target_os = "freebsd",
+        all(not(rust_analyzer), any(test, feature = "test-support"))
+    ),
+    allow(dead_code)
+)]
 struct TrackContext {
     participant_id: String,
     participant_name: String,
@@ -250,7 +258,15 @@ struct PollResult {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        not(feature = "webrtc"),
+        all(target_os = "windows", target_env = "gnu"),
+        target_os = "freebsd",
+        all(not(rust_analyzer), any(test, feature = "test-support"))
+    ),
+    allow(dead_code)
+)]
 struct InboundCounters {
     packets_received: u64,
     packets_lost: i64,
@@ -304,14 +320,11 @@ fn compute_network_stats(stats: &livekit_client::SessionStats) -> ComputedNetwor
     }
 }
 
-#[cfg(all(
-    not(rust_analyzer),
-    any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    )
+#[cfg(any(
+    not(feature = "webrtc"),
+    all(target_os = "windows", target_env = "gnu"),
+    target_os = "freebsd",
+    all(not(rust_analyzer), any(test, feature = "test-support"))
 ))]
 fn compute_remote_audio_stats(
     _stats: &livekit_client::SessionStats,
@@ -324,14 +337,10 @@ fn compute_remote_audio_stats(
     (Vec::new(), previous_inbound)
 }
 
-#[cfg(any(
-    rust_analyzer,
-    not(any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    ))
+#[cfg(all(
+    feature = "webrtc",
+    not(any(all(target_os = "windows", target_env = "gnu"), target_os = "freebsd")),
+    any(rust_analyzer, not(any(test, feature = "test-support")))
 ))]
 fn compute_remote_audio_stats(
     stats: &livekit_client::SessionStats,
@@ -457,14 +466,11 @@ fn compute_remote_audio_stats(
     (diagnostics, next_inbound)
 }
 
-#[cfg(all(
-    not(rust_analyzer),
-    any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    )
+#[cfg(any(
+    not(feature = "webrtc"),
+    all(target_os = "windows", target_env = "gnu"),
+    target_os = "freebsd",
+    all(not(rust_analyzer), any(test, feature = "test-support"))
 ))]
 fn extract_metrics(
     _stat: &livekit_client::RtcStats,
@@ -475,14 +481,10 @@ fn extract_metrics(
 ) {
 }
 
-#[cfg(any(
-    rust_analyzer,
-    not(any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    ))
+#[cfg(all(
+    feature = "webrtc",
+    not(any(all(target_os = "windows", target_env = "gnu"), target_os = "freebsd")),
+    any(rust_analyzer, not(any(test, feature = "test-support")))
 ))]
 fn extract_metrics(
     stat: &livekit_client::RtcStats,

@@ -10,55 +10,38 @@ use serde::{Deserialize, Serialize};
 mod record;
 pub use record::CaptureInput;
 
-#[cfg(any(
-    rust_analyzer,
-    not(any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    ))
+#[cfg(all(
+    feature = "webrtc",
+    not(any(all(target_os = "windows", target_env = "gnu"), target_os = "freebsd")),
+    any(rust_analyzer, not(any(test, feature = "test-support")))
 ))]
 mod livekit_client;
-#[cfg(any(
-    rust_analyzer,
-    not(any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    ))
+#[cfg(all(
+    feature = "webrtc",
+    not(any(all(target_os = "windows", target_env = "gnu"), target_os = "freebsd")),
+    any(rust_analyzer, not(any(test, feature = "test-support")))
 ))]
 pub use livekit_client::*;
 
-#[cfg(all(
-    not(rust_analyzer),
-    any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    )
+#[cfg(any(
+    not(feature = "webrtc"),
+    all(target_os = "windows", target_env = "gnu"),
+    target_os = "freebsd",
+    all(not(rust_analyzer), any(test, feature = "test-support"))
 ))]
 mod mock_client;
-#[cfg(all(
-    not(rust_analyzer),
-    any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    )
+#[cfg(any(
+    not(feature = "webrtc"),
+    all(target_os = "windows", target_env = "gnu"),
+    target_os = "freebsd",
+    all(not(rust_analyzer), any(test, feature = "test-support"))
 ))]
 pub mod test;
-#[cfg(all(
-    not(rust_analyzer),
-    any(
-        test,
-        feature = "test-support",
-        all(target_os = "windows", target_env = "gnu"),
-        target_os = "freebsd"
-    )
+#[cfg(any(
+    not(feature = "webrtc"),
+    all(target_os = "windows", target_env = "gnu"),
+    target_os = "freebsd",
+    all(not(rust_analyzer), any(test, feature = "test-support"))
 ))]
 pub use mock_client::*;
 

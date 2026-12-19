@@ -5,7 +5,7 @@ use std::process::Command;
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     #[cfg(target_os = "linux")]
-    if target_os == "linux" {
+    if target_os == "linux" && std::env::var_os("CARGO_FEATURE_WEBRTC").is_some() {
         // Add rpaths for libraries that webrtc-sys dlopens at runtime.
         // This is mostly required for hosts with non-standard SO installation
         // locations such as NixOS.
