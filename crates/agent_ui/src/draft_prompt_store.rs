@@ -145,9 +145,16 @@ pub fn display_label_for_draft(
     thread_id: ThreadId,
     cx: &App,
 ) -> Option<SharedString> {
-    let in_memory = workspace
-        .and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx))
-        .and_then(|panel| panel.read(cx).editor_text_if_in_memory(thread_id, cx));
+    let panel = workspace.and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx));
+    draft_label(panel.map(|panel| panel.read(cx)), thread_id, cx)
+}
+
+pub(crate) fn draft_label(
+    panel: Option<&AgentPanel>,
+    thread_id: ThreadId,
+    cx: &App,
+) -> Option<SharedString> {
+    let in_memory = panel.and_then(|panel| panel.editor_text_if_in_memory(thread_id, cx));
     match in_memory {
         Some(Some(raw)) => return truncate_draft_label(&raw),
         Some(None) => return None,
