@@ -1008,6 +1008,19 @@ debug = "full"
 lto = false
 codegen-units = 16
 
+[profile.release-fast-small]
+inherits = "release-fast"
+panic = "abort"
+
+[profile.release-size]
+inherits = "release"
+debug = false
+strip = "symbols"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
 [workspace.lints.cargo]
 # Production-only dependencies appear unused in test-support builds.
 # cargo-shear serves the same purpose without these configuration-dependent warnings.
