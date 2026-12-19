@@ -22187,6 +22187,35 @@ async fn test_linked_worktree_real_git_status_updates_after_external_change(
         "a worktree edit should only update statuses"
     );
 
+    project
+        .update(cx, |project, cx| {
+            project
+                .git_store()
+                .update(cx, |store, cx| store.reload_repositories(cx))
+        })
+        .await
+        .expect("reload linked-worktree repositories");
+    std::fs::write(linked_worktree.join("src/changed.txt"), "original\n")
+        .expect("restore external worktree file after reloading repositories");
+    cx.condition(&repository, |repository, _| {
+        repository
+            .status_for_path(&repo_path("src/changed.txt"))
+            .is_none()
+    })
+    .await;
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.work_directory_abs_path.as_ref(), linked_worktree);
+    });
+    std::fs::write(linked_worktree.join("src/changed.txt"), "changed\n")
+        .expect("modify external worktree file after monitor recovery");
+    cx.condition(&repository, |repository, _| {
+        repository
+            .status_for_path(&repo_path("src/changed.txt"))
+            .map(|entry| entry.status)
+            == Some(StatusCode::Modified.worktree())
+    })
+    .await;
+
     std::fs::write(linked_worktree.join("src/transient.txt"), "temporary\n")
         .expect("create transient worktree file");
     std::fs::write(linked_worktree.join("src/untracked.txt"), "persistent\n")
