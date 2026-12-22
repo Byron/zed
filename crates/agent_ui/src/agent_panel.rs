@@ -50,10 +50,11 @@ use crate::{
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, CloseActiveThreadTab, ConversationView, CopyThreadToClipboard, Follow,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -6959,6 +6960,11 @@ impl AgentPanel {
         }
         panel
             .key_context(key_context)
+            .on_action(cx.listener(|panel, _: &CloseActiveThreadTab, window, cx| {
+                if let Some(index) = panel.active_thread_tab {
+                    panel.hide_thread_tab(index, window, cx);
+                }
+            }))
             .on_action(cx.listener(|panel, action: &ActivateItem, window, cx| {
                 panel.activate_thread_tab(action.0, window, cx);
             }))
@@ -12190,6 +12196,37 @@ mod tests {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(first, cx));
         });
         panel.read_with(&cx, |panel, _| assert!(panel.thread_tab_titles.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn test_cmd_w_closes_thread_tab_then_agent_panel(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            for path in ["keymaps/default-macos.json", "keymaps/macos/cursor.json"] {
+                let bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)
+                    .expect("macOS keymap");
+                cx.bind_keys(bindings);
+            }
+        });
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let first = active_thread_id(&panel, &cx);
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let second = active_thread_id(&panel, &cx);
+        assert!(cx.debug_bounds("TAB-thread-1").is_some());
+
+        cx.simulate_keystrokes("cmd-w");
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.is_active);
+            assert!(panel.hidden_thread_tabs.contains(&second));
+        });
+        assert_eq!(active_thread_id(&panel, &cx), first);
+        assert!(cx.debug_bounds("TAB-thread-0").is_none());
+
+        cx.simulate_keystrokes("cmd-w");
+        panel.read_with(&cx, |panel, _| assert!(!panel.is_active));
     }
 
     #[gpui::test]

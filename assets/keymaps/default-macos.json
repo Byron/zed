@@ -549,6 +549,7 @@
     "context": "AgentThreadTabs",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-w": "agent::CloseActiveThreadTab",
       "cmd-1": ["pane::ActivateItem", 0],
       "cmd-2": ["pane::ActivateItem", 1],
       "cmd-3": ["pane::ActivateItem", 2],
@@ -802,6 +803,13 @@
       "f5": "debugger::Rerun",
       "cmd-w": ["pane::CloseActiveItem", { "close_pinned": false }],
       "ctrl-alt-w": "workspace::CloseActiveDock",
+    },
+  },
+  {
+    "context": "Dock",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-w": "workspace::CloseActiveDock",
     },
   },
   {

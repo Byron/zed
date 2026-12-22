@@ -299,6 +299,8 @@ actions!(
         RemoveSelectedThread,
         /// Renames the currently selected thread.
         RenameSelectedThread,
+        /// Hides the active thread tab.
+        CloseActiveThreadTab,
         /// Starts a chat conversation with follow-up enabled.
         ChatWithFollow,
         /// Opens the active thread as a markdown file.

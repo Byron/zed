@@ -4866,6 +4866,8 @@ impl Workspace {
             dock.update(cx, |dock, cx| {
                 dock.set_open(false, window, cx);
             });
+            cx.focus_self(window);
+            self.serialize_workspace(window, cx);
             return true;
         }
         false
@@ -10850,6 +10852,11 @@ impl Render for Workspace {
                                         .into_any_element(),
                                 };
                                 let overlay = div()
+                                    .when_some(self.zoomed_position, |overlay, position| {
+                                        overlay.key_context(Dock::dispatch_context(cx)).track_focus(
+                                            &self.dock_at_position(position).focus_handle(cx),
+                                        )
+                                    })
                                     .occlude()
                                     .absolute()
                                     .overflow_hidden()
@@ -20795,6 +20802,56 @@ mod tests {
             let visible = workspace.status_bar_visible(cx);
             assert!(visible, "Status bar should be visible when show is true");
         });
+    }
+
+    #[gpui::test]
+    async fn test_cmd_w_closes_focused_dock(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )
+            .expect("macOS keymap");
+            cx.bind_keys(bindings);
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let (panel, pane) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            (panel, workspace.active_pane().clone())
+        });
+
+        for zoomed in [false, true] {
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+            if zoomed {
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            }
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.right_dock().read(cx).is_open());
+                assert_eq!(
+                    workspace.zoomed_position,
+                    zoomed.then_some(DockPosition::Right)
+                );
+            });
+
+            cx.simulate_keystrokes("cmd-w");
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(!workspace.right_dock().read(cx).is_open());
+                assert!(pane.focus_handle(cx).contains_focused(window, cx));
+                assert_eq!(pane.read(cx).items_len(), 1);
+            });
+        }
+
+        cx.simulate_keystrokes("cmd-w");
+        pane.read_with(cx, |pane, _| assert_eq!(pane.items_len(), 0));
     }
 
     #[gpui::test]
