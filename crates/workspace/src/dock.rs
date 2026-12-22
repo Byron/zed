@@ -1209,7 +1209,7 @@ impl Dock {
         }
     }
 
-    fn dispatch_context(cx: &App) -> KeyContext {
+    pub(crate) fn dispatch_context(cx: &App) -> KeyContext {
         let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
         dispatch_context.add("Dock");
 
