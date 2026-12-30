@@ -429,9 +429,24 @@ impl std::ops::Sub for GitSummary {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GitStatus {
     pub entries: Arc<[(RepoPath, FileStatus)]>,
+    pub renames: Arc<Renames>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Renames {
+    pub staged: HashMap<RepoPath, RepoPath>,
+    pub worktree: HashMap<RepoPath, RepoPath>,
+}
+
+impl Renames {
+    pub fn diff_paths<'a>(&'a self, path: &'a RepoPath) -> (&'a RepoPath, &'a RepoPath) {
+        let index = self.worktree.get(path).unwrap_or(path);
+        let head = self.staged.get(index).unwrap_or(index);
+        (head, index)
+    }
 }
 
 impl GitStatus {
@@ -447,18 +462,58 @@ impl GitStatus {
         use gix::status::plumbing::index_as_worktree::{Change as WorktreeChange, EntryStatus};
 
         let mut entries = BTreeMap::new();
+        let mut renames = Renames::default();
+        let in_scope = |path: &RelPath| {
+            path_prefixes.is_empty() || path_prefixes.iter().any(|prefix| path.starts_with(prefix))
+        };
+        let mut insert = |path: RepoPath, status| {
+            entries
+                .entry(path)
+                .and_modify(|existing| *existing = merge_status_sides(*existing, status))
+                .or_insert(status);
+        };
         for item in items {
             let path = item.location().to_str_lossy();
             let path = RelPath::from_unix_str(path.as_ref())?;
-            if !path_prefixes.is_empty()
-                && !path_prefixes.iter().any(|prefix| path.starts_with(prefix))
-            {
+            // Whole-file operations still need both paths. Pair them for diffs even when
+            // the status request only covers one side of a move.
+            let rename = match item {
+                Item::TreeIndex(IndexChange::Rewrite {
+                    source_location,
+                    copy: false,
+                    ..
+                }) => Some((
+                    source_location.as_ref(),
+                    &mut renames.staged,
+                    StatusCode::Deleted.index(),
+                )),
+                Item::IndexWorktree(WorktreeItem::Rewrite {
+                    source,
+                    copy: false,
+                    ..
+                }) => Some((
+                    source.rela_path(),
+                    &mut renames.worktree,
+                    StatusCode::Deleted.worktree(),
+                )),
+                _ => None,
+            };
+            if let Some((source, destinations, deletion)) = rename {
+                let source = RepoPath::new(&source.to_str_lossy())?;
+                if in_scope(&source) {
+                    insert(source.clone(), deletion);
+                }
+                destinations.insert(RepoPath::from_rel_path(path), source);
+            }
+            if !in_scope(path) {
                 continue;
             }
             let status = match item {
                 Item::TreeIndex(change) => {
                     let status = match change {
-                        IndexChange::Addition { .. } => StatusCode::Added,
+                        IndexChange::Addition { .. } | IndexChange::Rewrite { .. } => {
+                            StatusCode::Added
+                        }
                         IndexChange::Deletion { .. } => StatusCode::Deleted,
                         IndexChange::Modification {
                             previous_entry_mode,
@@ -473,9 +528,6 @@ impl GitStatus {
                             } else {
                                 StatusCode::Modified
                             }
-                        }
-                        IndexChange::Rewrite { .. } => {
-                            anyhow::bail!("unexpected staged status rewrite")
                         }
                     };
                     status.index()
@@ -500,17 +552,13 @@ impl GitStatus {
                     }
                     FileStatus::Untracked
                 }
-                Item::IndexWorktree(WorktreeItem::Rewrite { .. }) => {
-                    anyhow::bail!("unexpected worktree status rewrite")
-                }
+                Item::IndexWorktree(WorktreeItem::Rewrite { .. }) => FileStatus::Untracked,
             };
-            entries
-                .entry(RepoPath::from_rel_path(path))
-                .and_modify(|existing| *existing = merge_status_sides(*existing, status))
-                .or_insert(status);
+            insert(RepoPath::from_rel_path(path), status);
         }
         Ok(Self {
             entries: entries.into_iter().collect(),
+            renames: Arc::new(renames),
         })
     }
 }
@@ -597,15 +645,8 @@ impl FromStr for GitStatus {
         });
         Ok(Self {
             entries: entries.into(),
+            ..Default::default()
         })
-    }
-}
-
-impl Default for GitStatus {
-    fn default() -> Self {
-        Self {
-            entries: Arc::new([]),
-        }
     }
 }
 

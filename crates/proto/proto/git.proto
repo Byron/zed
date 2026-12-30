@@ -364,6 +364,8 @@ message StatusEntry {
   optional uint32 staged_diff_stat_deleted = 7;
   optional uint32 unstaged_diff_stat_added = 8;
   optional uint32 unstaged_diff_stat_deleted = 9;
+  optional string staged_rename_from = 10;
+  optional string worktree_rename_from = 11;
 }
 
 message StashEntry {

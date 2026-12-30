@@ -59,6 +59,7 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
+    pub renames: Arc<git::status::Renames>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
@@ -98,6 +99,7 @@ impl FakeGitRepositoryState {
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
+            renames: Default::default(),
             unmerged_paths: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
@@ -666,10 +668,7 @@ impl GitRepository for FakeGitRepository {
                         index_status: StatusCode::Deleted,
                         worktree_status: StatusCode::Added,
                     }),
-                    (_, Some(_), None, None) => FileStatus::Tracked(TrackedStatus {
-                        index_status: StatusCode::Deleted,
-                        worktree_status: StatusCode::Deleted,
-                    }),
+                    (_, Some(_), None, None) => StatusCode::Deleted.index(),
                     (_, None, Some(index), Some((fs, _))) => FileStatus::Tracked(TrackedStatus {
                         index_status: StatusCode::Added,
                         worktree_status: if fs == index {
@@ -704,6 +703,7 @@ impl GitRepository for FakeGitRepository {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             anyhow::Ok(GitStatus {
                 entries: entries.into(),
+                renames: state.renames.clone(),
             })
         });
         Task::ready(match result {

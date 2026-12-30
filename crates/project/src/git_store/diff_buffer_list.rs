@@ -332,6 +332,41 @@ impl DiffBufferList {
         self.repo.as_ref()
     }
 
+    fn rename_destinations<'a>(&self, repo: &'a Repository) -> HashMap<&'a RepoPath, &'a RepoPath> {
+        let mut destinations = HashMap::default();
+        if matches!(self.diff_base, DiffBase::Head | DiffBase::Index) {
+            for (path, source) in &repo.renames.worktree {
+                destinations.insert(source, path);
+            }
+        }
+        if matches!(self.diff_base, DiffBase::Head | DiffBase::Staged) {
+            for (path, source) in &repo.renames.staged {
+                // A staged move can be followed by another move in the worktree.
+                let destination = destinations.get(path).copied().unwrap_or(path);
+                destinations.insert(source, destination);
+            }
+        }
+        destinations
+    }
+
+    pub fn rename_destination(&self, path: &RepoPath, cx: &App) -> Option<StatusEntry> {
+        let repo = self.repo.as_ref()?.read(cx);
+        let destinations = self.rename_destinations(repo);
+        repo.status_for_path(destinations.get(path)?)
+    }
+
+    fn diff_entries<'a>(
+        &self,
+        repo: &'a Repository,
+    ) -> impl Iterator<Item = StatusEntry> + use<'a> {
+        let destinations = self.rename_destinations(repo);
+        let staged = self.diff_base == DiffBase::Staged;
+        repo.cached_status().filter(move |entry| {
+            // A staged rename can have a new, unrelated file at its old path.
+            !(destinations.contains_key(&entry.repo_path) && (staged || entry.status.is_deleted()))
+        })
+    }
+
     pub fn changed_entries(&self, cx: &App) -> Vec<BranchDiffEntry> {
         let mut output = Vec::new();
         let Some(repo) = self.repo.as_ref() else {
@@ -341,7 +376,7 @@ impl DiffBufferList {
         let repo = repo.read(cx);
         let mut seen = HashSet::default();
 
-        for item in repo.cached_status() {
+        for item in self.diff_entries(repo) {
             seen.insert(item.repo_path.clone());
             let Some(status) = self.status_for_path(&item.repo_path, cx) else {
                 continue;
@@ -389,7 +424,7 @@ impl DiffBufferList {
         {
             let mut seen = HashSet::default();
 
-            for item in repo.read(cx).cached_status() {
+            for item in self.diff_entries(repo.read(cx)) {
                 let status = match self.diff_base {
                     DiffBase::Head => Some(item.status),
                     DiffBase::Index => item.status.staging().has_unstaged().then_some(item.status),

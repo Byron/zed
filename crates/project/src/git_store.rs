@@ -260,11 +260,12 @@ enum DiffBaseLoadKind {
 }
 
 impl DiffBaseLoad {
-    fn revisions(&self) -> Vec<String> {
-        let path = self.repo_path.as_unix_str();
+    fn revisions(&self, renames: &status::Renames) -> Vec<String> {
+        let (head, index) = renames.diff_paths(&self.repo_path);
+        let index = format!(":{}", index.as_unix_str());
         match self.kind {
-            DiffBaseLoadKind::Committed(_) => vec![format!("HEAD:{path}"), format!(":{path}")],
-            DiffBaseLoadKind::Staged(_) => vec![format!(":{path}")],
+            DiffBaseLoadKind::Committed(_) => vec![format!("HEAD:{}", head.as_unix_str()), index],
+            DiffBaseLoadKind::Staged(_) => vec![index],
         }
     }
 
@@ -341,12 +342,17 @@ async fn load_revision_groups(
     results
 }
 
-async fn load_diff_bases(state: RepositoryState, loads: Vec<DiffBaseLoad>, cx: AsyncApp) {
+async fn load_diff_bases(
+    state: RepositoryState,
+    loads: Vec<DiffBaseLoad>,
+    renames: Arc<status::Renames>,
+    cx: AsyncApp,
+) {
     match state {
         RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
             // A batch can hold many texts, so decode them off the main thread.
             cx.background_spawn(async move {
-                let groups = loads.iter().map(DiffBaseLoad::revisions).collect();
+                let groups = loads.iter().map(|load| load.revisions(&renames)).collect();
                 let results = load_revision_groups(backend.as_ref(), groups).await;
                 for (load, texts) in loads.into_iter().zip(results) {
                     load.finish(texts);
@@ -678,7 +684,7 @@ pub struct StatusEntry {
 }
 
 impl StatusEntry {
-    fn to_proto(&self) -> proto::StatusEntry {
+    fn to_proto(&self, renames: &status::Renames) -> proto::StatusEntry {
         let simple_status = match self.status {
             FileStatus::Ignored | FileStatus::Untracked => proto::GitStatus::Added as i32,
             FileStatus::Unmerged { .. } => proto::GitStatus::Conflict as i32,
@@ -702,6 +708,14 @@ impl StatusEntry {
             staged_diff_stat_deleted: self.staged_diff_stat.map(|ds| ds.deleted),
             unstaged_diff_stat_added: self.unstaged_diff_stat.map(|ds| ds.added),
             unstaged_diff_stat_deleted: self.unstaged_diff_stat.map(|ds| ds.deleted),
+            staged_rename_from: renames
+                .staged
+                .get(&self.repo_path)
+                .map(|path| path.as_unix_str().to_owned()),
+            worktree_rename_from: renames
+                .worktree
+                .get(&self.repo_path)
+                .map(|path| path.as_unix_str().to_owned()),
         }
     }
 }
@@ -776,6 +790,7 @@ pub enum CommitDataState {
 pub struct RepositorySnapshot {
     pub id: RepositoryId,
     pub statuses_by_path: SumTree<StatusEntry>,
+    renames: Arc<status::Renames>,
     pub work_directory_abs_path: Arc<Path>,
     pub dot_git_abs_path: Arc<Path>,
     /// Absolute path to the directory holding this worktree's Git state.
@@ -6407,6 +6422,7 @@ impl RepositorySnapshot {
         Self {
             id,
             statuses_by_path: Default::default(),
+            renames: Default::default(),
             repository_dir_abs_path,
             dot_git_abs_path,
             common_dir_abs_path,
@@ -6438,7 +6454,7 @@ impl RepositorySnapshot {
             updated_statuses: self
                 .statuses_by_path
                 .iter()
-                .map(|entry| entry.to_proto())
+                .map(|entry| entry.to_proto(&self.renames))
                 .collect(),
             removed_statuses: Default::default(),
             current_merge_conflicts: self
@@ -6489,14 +6505,16 @@ impl RepositorySnapshot {
                 (Some(new_entry), Some(old_entry)) => {
                     match new_entry.repo_path.cmp(&old_entry.repo_path) {
                         Ordering::Less => {
-                            updated_statuses.push(new_entry.to_proto());
+                            updated_statuses.push(new_entry.to_proto(&self.renames));
                             current_new_entry = new_statuses.next();
                         }
                         Ordering::Equal => {
                             if new_entry.status != old_entry.status
                                 || new_entry.diff_stat != old_entry.diff_stat
+                                || self.renames.diff_paths(&new_entry.repo_path)
+                                    != old.renames.diff_paths(&old_entry.repo_path)
                             {
-                                updated_statuses.push(new_entry.to_proto());
+                                updated_statuses.push(new_entry.to_proto(&self.renames));
                             }
                             current_old_entry = old_statuses.next();
                             current_new_entry = new_statuses.next();
@@ -6512,7 +6530,7 @@ impl RepositorySnapshot {
                     current_old_entry = old_statuses.next();
                 }
                 (Some(new_entry), None) => {
-                    updated_statuses.push(new_entry.to_proto());
+                    updated_statuses.push(new_entry.to_proto(&self.renames));
                     current_new_entry = new_statuses.next();
                 }
                 (None, None) => break,
@@ -7085,6 +7103,16 @@ impl Repository {
         self.git_store.upgrade()
     }
 
+    fn update_renames(&mut self, renames: Arc<status::Renames>, cx: &mut Context<Self>) -> bool {
+        if self.snapshot.renames == renames {
+            return false;
+        }
+        self.snapshot.renames = renames;
+        // Editing a destination can change the match without touching HEAD or the index.
+        self.reload_buffer_diff_bases(cx);
+        true
+    }
+
     fn reload_buffer_diff_bases(&mut self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         let git_store = self.git_store.clone();
@@ -7147,18 +7175,20 @@ impl Repository {
                     })
                 })?;
 
+                let renames = this.read_with(&cx, |this, _| this.snapshot.renames.clone());
                 let buffer_diff_base_changes = cx
                     .background_spawn(async move {
                         let mut revision_groups = Vec::new();
                         for (_, repo_path, is_symlink, current_index_text, current_head_text) in
                             &repo_diff_state_updates
                         {
+                            let (head, index) = renames.diff_paths(repo_path);
                             let mut revisions = Vec::new();
                             if current_index_text.is_some() && !*is_symlink {
-                                revisions.push(format!(":{}", repo_path.as_unix_str()));
+                                revisions.push(format!(":{}", index.as_unix_str()));
                             }
                             if current_head_text.is_some() && !*is_symlink {
-                                revisions.push(format!("HEAD:{}", repo_path.as_unix_str()));
+                                revisions.push(format!("HEAD:{}", head.as_unix_str()));
                             }
                             revision_groups.push(revisions);
                         }
@@ -9551,9 +9581,17 @@ impl Repository {
         let this = cx.weak_entity();
         let git_store = self.git_store.clone();
         let abs_path = self.snapshot.repo_path_to_abs_path(&path);
+        // Staging content alone leaves an unstaged move in the worktree.
+        let index_path = self
+            .snapshot
+            .renames
+            .worktree
+            .get(&path)
+            .unwrap_or(&path)
+            .clone();
         self.send_keyed_job(
             "spawn_set_index_text_job",
-            Some(GitJobKey::WriteIndex(vec![path.clone()])),
+            Some(GitJobKey::WriteIndex(vec![index_path.clone()])),
             None,
             move |git_repo, mut cx| async move {
                 log::debug!(
@@ -9576,7 +9614,7 @@ impl Repository {
                         let content =
                             content.map(|content| encode_text(content, encoding, has_bom));
                         backend
-                            .set_index_text(path.clone(), content, environment.clone(), executable)
+                            .set_index_text(index_path, content, environment.clone(), executable)
                             .await?;
                     }
                     RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
@@ -10609,23 +10647,35 @@ impl Repository {
         self.snapshot.remote_origin_url = update.remote_origin_url;
         self.snapshot.remote_default_branch = update.remote_default_branch.map(SharedString::from);
 
-        let edits = update
-            .removed_statuses
-            .into_iter()
-            .filter_map(|path| {
-                Some(sum_tree::Edit::Remove(PathKey(
-                    RelPath::from_unix_str(&path).log_err()?.into(),
-                )))
-            })
-            .chain(
-                update
-                    .updated_statuses
-                    .into_iter()
-                    .filter_map(|updated_status| {
-                        Some(sum_tree::Edit::Insert(updated_status.try_into().log_err()?))
-                    }),
-            )
-            .collect::<Vec<_>>();
+        let renames = Arc::make_mut(&mut self.snapshot.renames);
+        let mut edits = Vec::new();
+        for path in update.removed_statuses {
+            let Some(path) = RepoPath::from_proto(&path).log_err() else {
+                continue;
+            };
+            renames.staged.remove(&path);
+            renames.worktree.remove(&path);
+            edits.push(Edit::Remove(PathKey(path.as_ref().clone())));
+        }
+        for mut status in update.updated_statuses {
+            let staged = status.staged_rename_from.take();
+            let worktree = status.worktree_rename_from.take();
+            let Some(entry) = StatusEntry::try_from(status).log_err() else {
+                continue;
+            };
+            for (pairs, source) in [
+                (&mut renames.staged, staged),
+                (&mut renames.worktree, worktree),
+            ] {
+                if let Some(source) = source.and_then(|path| RepoPath::from_proto(&path).log_err())
+                {
+                    pairs.insert(entry.repo_path.clone(), source);
+                } else {
+                    pairs.remove(&entry.repo_path);
+                }
+            }
+            edits.push(Edit::Insert(entry));
+        }
         if conflicts_changed || !edits.is_empty() {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
@@ -10978,11 +11028,15 @@ impl Repository {
         // and no load can join once it starts.
         let loads = Rc::new(RefCell::new(vec![load]));
         let pending_loads = Rc::downgrade(&loads);
+        let this = self.this.clone();
         let _ = self.send_job("load_diff_bases", None, move |state, cx| async move {
+            let Ok(renames) = this.read_with(&cx, |this, _| this.snapshot.renames.clone()) else {
+                return;
+            };
             let loads = Rc::into_inner(loads)
                 .map(RefCell::into_inner)
                 .unwrap_or_default();
-            load_diff_bases(state, loads, cx).await;
+            load_diff_bases(state, loads, renames, cx).await;
         });
         self.pending_diff_base_loads = (self.job_id, pending_loads);
     }
@@ -11133,7 +11187,7 @@ impl Repository {
 
                 let has_head = prev_snapshot.head_commit.is_some();
 
-                let changed_path_statuses = cx
+                let (changed_path_statuses, renames) = cx
                     .background_spawn(async move {
                         let changed_paths =
                             GitStore::limit_repo_paths(GitStore::coalesce_repo_paths(
@@ -11224,12 +11278,12 @@ impl Repository {
                                 unstaged_diff_stat: current_unstaged_diff_stat,
                             }));
                         }
-                        anyhow::Ok(changed_path_statuses)
+                        anyhow::Ok((changed_path_statuses, statuses.renames))
                     })
                     .await?;
 
                 this.update(&mut cx, |this, cx| {
-                    if !changed_path_statuses.is_empty() {
+                    if this.update_renames(renames, cx) || !changed_path_statuses.is_empty() {
                         cx.emit(RepositoryEvent::StatusesChanged);
                         this.snapshot
                             .statuses_by_path
@@ -13537,6 +13591,123 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_rename_diff_hunks(cx: &mut TestAppContext) {
+        use diff_buffer_list::{DiffBase, DiffBufferList};
+        use util::path;
+
+        init_test(cx);
+        let root = Path::new(path!("/project"));
+        let dot_git = root.join(".git");
+        let head = "one\ntwo\nthree\nfour\nfive\n";
+        let index = "one\nTWO\nthree\nfour\nfive\n";
+        let worktree = "one\nTWO\nthree\nFOUR\nfive\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root, json!({ ".git": {}, "new": worktree }))
+            .await;
+        fs.set_head_and_index_for_repo(&dot_git, &[("old", head.into())]);
+        fs.set_index_for_repo(&dot_git, &[("staged", index.into())]);
+        fs.with_git_state(&dot_git, false, |state| {
+            let mut renames = status::Renames::default();
+            renames.staged.insert(repo_path("staged"), repo_path("old"));
+            renames
+                .worktree
+                .insert(repo_path("new"), repo_path("staged"));
+            state.renames = Arc::new(renames);
+        })
+        .expect("set rename pairs");
+
+        let project = Project::test(fs.clone(), [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let mut loaded = Vec::new();
+        for (base, source, path, expected_base, rows) in [
+            (DiffBase::Index, "staged", "new", index, 1),
+            (DiffBase::Staged, "old", "staged", head, 1),
+            (DiffBase::Head, "old", "new", head, 2),
+        ] {
+            let list = cx.new(|cx| DiffBufferList::new(base, git_store.clone(), None, cx));
+            let buffers = list.update(cx, |list, cx| {
+                let target = list
+                    .rename_destination(&repo_path(source), cx)
+                    .expect("follow old path");
+                assert_eq!(target.repo_path, repo_path(path));
+                list.load_buffers(cx)
+            });
+            assert_eq!(buffers.len(), 1);
+            let buffer = buffers.into_iter().next().expect("rename destination");
+            assert_eq!(buffer.repo_path, repo_path(path));
+            let buffer = buffer.load.await.expect("open rename diff");
+            buffer.diff.read_with(cx, |diff, cx| {
+                assert_eq!(diff.base_text_string(cx).as_deref(), Some(expected_base));
+                assert_eq!(diff.changed_row_counts(), (rows, rows));
+            });
+            loaded.push(buffer);
+        }
+
+        let unstaged = loaded.first().expect("unstaged diff");
+        git_store.update(cx, |store, cx| {
+            let buffer_id = unstaged.main_buffer.read(cx).remote_id();
+            store
+                .stage_hunks(
+                    unstaged.main_buffer.clone(),
+                    unstaged.diff.clone(),
+                    vec![Anchor::min_max_range_for_buffer(buffer_id)],
+                    cx,
+                )
+                .expect("stage worktree edit");
+        });
+        cx.run_until_parked();
+        fs.with_git_state(&dot_git, false, |state| {
+            assert_eq!(state.index_contents.len(), 1);
+            assert_eq!(
+                state
+                    .index_contents
+                    .get(&repo_path("staged"))
+                    .map(Vec::as_slice),
+                Some(worktree.as_bytes())
+            );
+        })
+        .expect("inspect index");
+        assert_eq!(
+            unstaged
+                .diff
+                .read_with(cx, |diff, _| diff.changed_row_counts()),
+            (0, 0)
+        );
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repository")
+        });
+        repository.update(cx, |repo, cx| {
+            let snapshot = repo.snapshot();
+            let mut unpaired = snapshot.clone();
+            unpaired.renames = Default::default();
+            repo.apply_remote_update(unpaired.build_update(&snapshot, 1), cx)
+                .expect("remove rename pairs");
+            assert_eq!(repo.renames, unpaired.renames);
+            repo.apply_remote_update(snapshot.initial_update(1), cx)
+                .expect("restore rename pairs");
+            assert_eq!(repo.renames, snapshot.renames);
+        });
+
+        fs.with_git_state(&dot_git, false, |state| {
+            Arc::make_mut(&mut state.renames).worktree.clear();
+        })
+        .expect("break worktree rename");
+        repository.update(cx, |repo, cx| {
+            repo.paths_changed(vec![repo_path("new")], None, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !unstaged
+                .diff
+                .read_with(cx, |diff, _| diff.base_text_exists())
+        );
+    }
+
+    #[gpui::test]
     async fn test_diff_base_loads_fail_when_their_job_is_dropped(cx: &mut TestAppContext) {
         init_test(cx);
         let (_, _, repository) = setup_repository(cx, &[]).await;
@@ -15385,7 +15556,10 @@ async fn compute_snapshot(
     log::debug!("new merge details: {merge_details:?}");
 
     this.update(cx, |this, cx| {
-        if conflicts_changed || statuses_by_path != this.snapshot.statuses_by_path {
+        if this.update_renames(statuses.renames, cx)
+            || conflicts_changed
+            || statuses_by_path != this.snapshot.statuses_by_path
+        {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
         if stash_entries != this.snapshot.stash_entries {

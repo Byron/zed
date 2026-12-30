@@ -1395,18 +1395,27 @@ impl RealGitRepository {
     fn gix_status_options() -> gix::status::monitor::Options {
         gix::status::monitor::Options {
             untracked_files: gix::status::UntrackedFiles::Files,
-            tree_index_track_renames: gix::status::tree_index::TrackRenames::Disabled,
+            tree_index_track_renames: gix::status::tree_index::TrackRenames::Given(
+                Default::default(),
+            ),
+            worktree_rewrites: Some(Default::default()),
             ..Default::default()
         }
     }
 
     fn gitoxide_status(
         git_dir: &Path,
+        trusted: bool,
         monitor: Option<&Mutex<gix::status::WorktreeStatusHandle>>,
         path_prefixes: &[RepoPath],
         changes: &gix::notify::Changes,
     ) -> Result<Option<GitStatus>> {
-        let repository = gix::open_opts(git_dir, Self::gix_open_options())?;
+        // Comparing untracked files can run clean filters from the repository's config.
+        let mut options = Self::gix_open_options();
+        if !trusted {
+            options = options.filter_config_section(|_| false);
+        }
+        let repository = gix::open_opts(git_dir, options)?;
         if repository.git_dir_trust() != gix::sec::Trust::Full {
             // Git's safe.directory configuration decides access to repositories owned by someone else.
             return Ok(None);
@@ -1431,20 +1440,14 @@ impl RealGitRepository {
         }
 
         let options = Self::gix_status_options();
-        let patterns = if path_prefixes.iter().any(|path| path.is_empty()) {
-            Vec::new()
-        } else {
-            path_prefixes
-                .iter()
-                .map(|path| format!(":(top,literal){}", path.as_unix_str()).into())
-                .collect()
-        };
+        // Rename candidates can lie outside the requested paths. Filter after pairing them,
+        // just as we do for the monitor's repository-wide snapshot.
         let items = repository
             .status(gix::progress::Discard, None)?
             .untracked_files(options.untracked_files)
             .tree_index_track_renames(options.tree_index_track_renames)
-            .index_worktree_rewrites(None)
-            .into_vec(patterns)?;
+            .index_worktree_rewrites(options.worktree_rewrites)
+            .into_vec(Vec::new())?;
         GitStatus::from_gix_items(&items, path_prefixes).map(Some)
     }
 
@@ -2264,14 +2267,20 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary_in_worktree();
         let git_dir = self.git_dir.clone();
         let monitor = self.status_monitor.lock().upgrade();
+        let trusted = self.is_trusted();
         let path_prefixes = path_prefixes.to_vec();
         log::debug!("Checking for git status in {path_prefixes:?}");
         self.executor.spawn(async move {
-            if let Some(status) =
-                Self::gitoxide_status(&git_dir, monitor.as_deref(), &path_prefixes, &changes)
-                    .with_context(|| format!("reading Gitoxide status for {git_dir:?}"))
-                    .log_err()
-                    .flatten()
+            if let Some(status) = Self::gitoxide_status(
+                &git_dir,
+                trusted,
+                monitor.as_deref(),
+                &path_prefixes,
+                &changes,
+            )
+            .with_context(|| format!("reading Gitoxide status for {git_dir:?}"))
+            .log_err()
+            .flatten()
             {
                 return Ok(status);
             }
@@ -4845,6 +4854,55 @@ mod tests {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &status))
         );
+    }
+
+    #[gpui::test]
+    async fn test_gitoxide_rename_diff_paths(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("create repository directory");
+        let root = directory.path();
+        git_init_repo(root);
+        fs::write(root.join("old"), "one\ntwo\nthree\nfour\nfive\n").expect("write file");
+        git_command(root, ["add", "old"]);
+        git_command(root, ["commit", "-m", "Initial"]);
+        git_command(root, ["mv", "old", "staged"]);
+        fs::write(root.join("staged"), "one\nTWO\nthree\nfour\nfive\n").expect("edit staged file");
+        git_command(root, ["add", "staged"]);
+        fs::rename(root.join("staged"), root.join("new")).expect("move staged file");
+        fs::write(root.join("new"), "one\nTWO\nthree\nFOUR\nfive\n").expect("edit worktree file");
+
+        let mut repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open repository");
+        repository.any_git_binary_path = root.join("missing-git");
+        let old = repo_path("old");
+        let staged = repo_path("staged");
+        let new = repo_path("new");
+        let status = repository.status(&[]).await.expect("unmonitored status");
+        assert_eq!(status.renames.diff_paths(&new), (&old, &staged));
+        assert_eq!(status.renames.diff_paths(&staged), (&old, &staged));
+
+        let mut monitor = repository
+            .monitor(&[])
+            .expect("start monitor")
+            .expect("available monitor");
+        repository.service_monitor(&mut monitor);
+        let scoped = repository
+            .status(std::slice::from_ref(&old))
+            .await
+            .expect("scoped status");
+        assert_eq!(scoped.renames, status.renames);
+        assert_eq!(
+            &*scoped.entries,
+            &[(old.clone(), StatusCode::Deleted.index())]
+        );
+        fs::write(root.join("new"), "unrelated\n").expect("replace destination");
+        let scoped = repository
+            .status(std::slice::from_ref(&new))
+            .await
+            .expect("refresh destination");
+        assert_eq!(scoped.renames.diff_paths(&new), (&new, &new));
+        assert_eq!(scoped.renames.diff_paths(&staged), (&old, &staged));
     }
 
     #[gpui::test]

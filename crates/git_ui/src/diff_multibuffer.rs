@@ -240,7 +240,14 @@ impl DiffMultibuffer {
             return;
         };
         let repo = git_repo.read(cx);
-        let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status, cx);
+        let diff = self.branch_diff.read(cx);
+        let path_key = if (entry.status.is_deleted() || diff.diff_base() == &DiffBase::Staged)
+            && let Some(destination) = diff.rename_destination(&entry.repo_path, cx)
+        {
+            project_diff_path_key(repo, &destination.repo_path, destination.status, cx)
+        } else {
+            project_diff_path_key(repo, &entry.repo_path, entry.status, cx)
+        };
 
         self.move_to_path(path_key, window, cx)
     }
@@ -603,8 +610,9 @@ impl DiffMultibuffer {
                     );
                 }
                 if is_excerpt_newly_added
-                    && (file_status.is_deleted()
+                    && ((file_status.is_deleted() && snapshot.is_empty())
                         || (file_status.is_untracked()
+                            && !diff_snapshot.base_text_exists()
                             && GitPanelSettings::get_global(cx).collapse_untracked_diff))
                 {
                     needs_fold = true;
