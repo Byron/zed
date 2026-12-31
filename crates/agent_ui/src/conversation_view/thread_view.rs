@@ -6,7 +6,7 @@ use crate::{
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, ops::Range, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
@@ -747,6 +747,7 @@ pub struct ThreadView {
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    expanded_tool_groups: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
@@ -1361,6 +1362,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            expanded_tool_groups: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
@@ -7799,7 +7801,134 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
     }
 }
 
+fn command_failed(output: &acp_thread::TerminalOutput) -> bool {
+    output.exit_status.exit_code.is_some_and(|code| code != 0)
+        || output.exit_status.signal.is_some()
+}
+
+struct ToolGroup {
+    entries: Range<usize>,
+    first_id: acp_v2::ToolCallId,
+    label: SharedString,
+}
+
+impl ToolGroup {
+    fn at(thread: &AcpThread, index: usize, cx: &App) -> Option<Self> {
+        let entries = thread.entries();
+        let entry = entries.get(index)?;
+        let AgentThreadEntry::ToolCall(call) = entry else {
+            return None;
+        };
+        let edits = matches!(call.kind(), acp_v2::ToolKind::Edit);
+        let activity = |entry: &AgentThreadEntry| {
+            let AgentThreadEntry::ToolCall(call) = entry else {
+                return None;
+            };
+            if call.status() != ToolCallStatus::Completed
+                || call.is_subagent()
+                || call.sandbox_not_applied.is_some()
+                || matches!(call.kind(), acp_v2::ToolKind::Edit) != edits
+                || call
+                    .terminals()
+                    .any(|terminal| terminal.read(cx).output().is_none_or(command_failed))
+                || thread.pending_permission_requests().any(|request| {
+                    request
+                        .generic_request()
+                        .and_then(|request| ThreadView::permission_tool_call(thread, request))
+                        .is_some_and(|(_, subject)| subject.id == call.id)
+                })
+            {
+                return None;
+            }
+            match call.kind() {
+                acp_v2::ToolKind::Execute => Some(("command", "commands")),
+                acp_v2::ToolKind::Read => Some(("read", "reads")),
+                acp_v2::ToolKind::Search => Some(("search", "searches")),
+                acp_v2::ToolKind::Fetch => Some(("fetch", "fetches")),
+                acp_v2::ToolKind::Edit => Some(("edit", "edits")),
+                _ => None,
+            }
+        };
+        activity(entry)?;
+        let start = index
+            - entries
+                .get(..index)?
+                .iter()
+                .rev()
+                .map_while(activity)
+                .count();
+        let AgentThreadEntry::ToolCall(first) = entries.get(start)? else {
+            return None;
+        };
+        let mut counts = IndexMap::default();
+        let mut end = start;
+        for name in entries.get(start..)?.iter().map_while(activity) {
+            *counts.entry(name).or_insert(0) += 1;
+            end += 1;
+        }
+        if end - start == 1
+            && !matches!(
+                first.kind(),
+                acp_v2::ToolKind::Execute | acp_v2::ToolKind::Edit
+            )
+        {
+            return None;
+        }
+        let label = counts
+            .into_iter()
+            .map(|((singular, plural), count)| {
+                let name = if count == 1 { singular } else { plural };
+                format!("{count} {name}")
+            })
+            .join(", ");
+        Some(Self {
+            entries: start..end,
+            first_id: first.id.clone(),
+            label: label.into(),
+        })
+    }
+}
+
 impl ThreadView {
+    fn render_tool_group(&self, group: &ToolGroup, cx: &Context<Self>) -> AnyElement {
+        let id = group.first_id.clone();
+        let entries = group.entries.clone();
+        let expanded = self.expanded_tool_groups.contains(&id);
+        h_flex()
+            .id(("tool-group", entries.start))
+            .debug_selector(|| format!("tool-group-{}", group.label))
+            .role(gpui::Role::Button)
+            .aria_label(group.label.clone())
+            .aria_expanded(expanded)
+            .mx_5()
+            .py_1()
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Label::new(group.label.clone())
+                    .size(LabelSize::Custom(self.tool_name_font_size()))
+                    .color(Color::Muted),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_tool_groups.remove(&id) {
+                    this.list_state.pause_following_tail();
+                    this.expanded_tool_groups.insert(id.clone());
+                }
+                this.list_state.remeasure_items(entries.clone());
+                cx.notify();
+            }))
+            .into_any()
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -7811,12 +7940,23 @@ impl ThreadView {
             )
         };
 
+        // The virtual list can enter a run from either end. Scan it once per layout.
+        let group = RefCell::new(None::<ToolGroup>);
         list(
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
-                let entries = this.thread.read(cx).entries();
+                let thread = this.thread.read(cx);
+                let entries = thread.entries();
                 if let Some(entry) = entries.get(index) {
-                    let rendered = this.render_entry(index, entries.len(), entry, window, cx);
+                    let mut group = group.borrow_mut();
+                    if group
+                        .as_ref()
+                        .is_none_or(|group| !group.entries.contains(&index))
+                    {
+                        *group = ToolGroup::at(thread, index, cx);
+                    }
+                    let rendered =
+                        this.render_entry(index, entries.len(), entry, group.as_ref(), window, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
@@ -7837,6 +7977,7 @@ impl ThreadView {
         entry_ix: usize,
         total_entries: usize,
         entry: &AgentThreadEntry,
+        group: Option<&ToolGroup>,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -8111,15 +8252,25 @@ impl ThreadView {
                     }
                 }
 
-                let tool_call = self.render_any_tool_call(
-                    self.thread.read(cx).session_id(),
-                    entry_ix,
-                    tool_call,
-                    &self.focus_handle(cx),
-                    ToolCallLayout::Standalone,
-                    window,
-                    cx,
-                );
+                let summary = group
+                    .filter(|group| group.entries.start == entry_ix)
+                    .map(|group| self.render_tool_group(group, cx));
+                let show_card =
+                    group.is_none_or(|group| self.expanded_tool_groups.contains(&group.first_id));
+                if !show_card && summary.is_none() && !is_thread_bottom {
+                    return Empty.into_any();
+                }
+                let tool_call = v_flex().children(summary).when(show_card, |this| {
+                    this.child(self.render_any_tool_call(
+                        self.thread.read(cx).session_id(),
+                        entry_ix,
+                        tool_call,
+                        &self.focus_handle(cx),
+                        ToolCallLayout::Standalone,
+                        window,
+                        cx,
+                    ))
+                });
 
                 if let Some(handle) = self
                     .entry_view_state
@@ -8752,6 +8903,11 @@ impl ThreadView {
     }
 
     pub(crate) fn scroll_to_entry(&mut self, entry_ix: usize, cx: &mut Context<Self>) {
+        if let Some(group) = ToolGroup::at(self.thread.read(cx), entry_ix, cx)
+            && self.expanded_tool_groups.insert(group.first_id)
+        {
+            self.list_state.remeasure_items(group.entries);
+        }
         self.list_state.scroll_to(ListOffset {
             item_ix: entry_ix,
             offset_in_item: px(0.),
@@ -8932,14 +9088,8 @@ impl ThreadView {
                     // from a `ThreadView` action handler.
                     let view = view.clone();
                     cx.defer(move |cx| {
-                        view.update(cx, |this, cx| {
-                            this.list_state.scroll_to(gpui::ListOffset {
-                                item_ix: entry_ix,
-                                offset_in_item: gpui::px(0.),
-                            });
-                            cx.notify();
-                        })
-                        .ok();
+                        view.update(cx, |this, cx| this.scroll_to_entry(entry_ix, cx))
+                            .ok();
                     });
                 });
             let search_bar = cx.new(|cx| {
@@ -9784,14 +9934,7 @@ impl ThreadView {
             output.is_some_and(|output| output.original_content_len > output.content.len());
         let output_line_count = output.map(|output| output.content_line_count).unwrap_or(0);
 
-        let command_failed = command_finished
-            && output.is_some_and(|output| {
-                output
-                    .exit_status
-                    .exit_code
-                    .is_some_and(|exit_code| exit_code != 0)
-                    || output.exit_status.signal.is_some()
-            });
+        let command_failed = command_finished && output.is_some_and(command_failed);
 
         let time_elapsed = if let Some(output) = output {
             output.ended_at.duration_since(started_at)
@@ -13088,7 +13231,7 @@ impl ThreadView {
             .enumerate()
             .map(|(i, entry)| {
                 let actual_ix = start_ix + i;
-                subagent_view.render_entry(actual_ix, total_entries, entry, window, cx)
+                subagent_view.render_entry(actual_ix, total_entries, entry, None, window, cx)
             })
             .collect();
 

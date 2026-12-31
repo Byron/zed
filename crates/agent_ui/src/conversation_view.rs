@@ -17786,6 +17786,77 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_completed_tool_summary(cx: &mut TestAppContext) {
+        use acp_v2::{ToolCallStatus, ToolCallUpdate, ToolKind};
+
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        for (id, kind, status) in [
+            ("one", ToolKind::Execute, ToolCallStatus::Completed),
+            ("two", ToolKind::Search, ToolCallStatus::Completed),
+            ("three", ToolKind::Execute, ToolCallStatus::Completed),
+            ("failed", ToolKind::Execute, ToolCallStatus::Failed),
+            ("edit", ToolKind::Edit, ToolCallStatus::Completed),
+            ("another", ToolKind::Edit, ToolCallStatus::Completed),
+            ("running", ToolKind::Read, ToolCallStatus::InProgress),
+            ("script", ToolKind::Execute, ToolCallStatus::Completed),
+            ("patch", ToolKind::Edit, ToolCallStatus::Completed),
+            ("read", ToolKind::Read, ToolCallStatus::Completed),
+        ] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        ToolCallUpdate::new(id).title(id).kind(kind).status(status),
+                        cx,
+                    )
+                    .expect("tool update");
+            });
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-failed-standalone").is_some());
+        assert!(cx.debug_bounds("tool-call-running-standalone").is_some());
+        assert!(cx.debug_bounds("tool-group-1 command").is_some());
+        assert!(cx.debug_bounds("tool-call-script-standalone").is_none());
+        assert!(cx.debug_bounds("tool-group-1 edit").is_some());
+        assert!(cx.debug_bounds("tool-call-patch-standalone").is_none());
+        assert!(cx.debug_bounds("tool-call-read-standalone").is_some());
+        assert!(cx.debug_bounds("tool-group-2 edits").is_some());
+        let summary = "tool-group-2 commands, 1 search";
+        for expanded in [true, false] {
+            let bounds = cx.debug_bounds(summary).expect("completed tool summary");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            for card in [
+                "tool-call-one-standalone",
+                "tool-call-two-standalone",
+                "tool-call-three-standalone",
+            ] {
+                assert_eq!(cx.debug_bounds(card).is_some(), expanded, "{card}");
+            }
+            assert!(cx.debug_bounds("tool-call-edit-standalone").is_none());
+        }
+
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx)
+        });
+        let bar = view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("search bar");
+        bar.update_in(cx, |bar, window, cx| {
+            bar.query_editor
+                .update(cx, |editor, cx| editor.set_text("two", window, cx));
+            bar.update_matches(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-two-standalone").is_some());
+        assert!(cx.debug_bounds("tool-call-edit-standalone").is_none());
+    }
+
+    #[gpui::test]
     async fn test_terminal_snapshots_reuse_the_read_only_tool_view(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation_view, cx) =
@@ -17806,6 +17877,17 @@ pub(crate) mod tests {
                     cx,
                 )
                 .expect("reference before terminal state");
+        });
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("next")
+                        .title("Read")
+                        .kind(acp_v2::ToolKind::Read)
+                        .status(acp_v2::ToolCallStatus::Completed),
+                    cx,
+                )
+                .expect("completed read adjacent to failed command");
         });
         cx.run_until_parked();
         let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
