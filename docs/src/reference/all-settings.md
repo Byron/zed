@@ -7084,7 +7084,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `dock`                                 | `"left"`                                        | Dock on the `"left"`, `"right"`, or `"bottom"`.                                                                   |
 | `default_height`                       | `320`                                           | Default height in pixels when bottom-docked.                                                                      |
 | `max_idle_retained_threads`            | `5`                                             | Maximum eligible idle, reloadable threads retained in memory; `0` unloads every eligible idle thread.             |
-| `limit_content_width`                  | `true`                                          | Constrain and center panel content using `max_content_width`.                                                     |
+| `limit_content_width`                  | `true`                                          | Constrain and center content in the side dock and full screen. Above the editor, content uses the full width.    |
 | `max_content_width`                    | `850`                                           | Content-width limit in pixels when `limit_content_width` is enabled.                                              |
 | `default_model.provider`               | `"zed.dev"`                                     | Provider of the default model for new threads.                                                                    |
 | `default_model.model`                  | `"claude-sonnet-4"`                             | Default model for new threads.                                                                                    |
@@ -7108,7 +7108,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `thinking_display`                     | `"auto"`                                        | Thinking-block presentation: `"auto"`, `"preview"`, `"always_expanded"`, or `"always_collapsed"`.                 |
 | `cancel_generation_on_terminal_stop`   | `true`                                          | Cancel generation when clicking the terminal tool's Stop button.                                                  |
 | `use_modifier_to_send`                 | `false`                                         | Require the platform's primary modifier with Enter to send messages.                                              |
-| `message_editor_min_lines`             | `4`                                             | Minimum message-editor height in lines.                                                                           |
+| `message_editor_min_lines`             | `4`                                             | Minimum prompt height in active chats. Above the editor, the prompt grows from one line to this limit.           |
 | `show_turn_stats`                      | `false`                                         | Show generation time and completed-turn duration.                                                                 |
 | `show_merge_conflict_indicator`        | `true`                                          | Show the status-bar merge-conflict indicator for agent-assisted resolution.                                       |
 

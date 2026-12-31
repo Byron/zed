@@ -7199,7 +7199,7 @@ fn panels_page() -> SettingsPage {
                 discriminant: SettingItem {
                     files: USER,
                     title: "Limit Content Width",
-                    description: "Whether to constrain the agent panel content to a maximum width, centering it when the panel is wider, for optimal readability.",
+                    description: "Center agent content and limit its width in the side dock and full screen. Above the editor, content uses the available width.",
                     field: Box::new(SettingField::<bool> {
                         organization_override: None,
                         json_path: Some("agent.limit_content_width"),
@@ -9660,8 +9660,8 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Message Editor Min Lines",
-                description: "Minimum number of lines to display in the agent message editor.",
+                title: "Message Editor Lines",
+                description: "Minimum height in lines for active chats. Above the editor, the prompt grows from one line to this limit. Drag the top edge at the limit to resize it for the current tab.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent.message_editor_min_lines"),

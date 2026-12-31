@@ -1,5 +1,6 @@
 use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    agent_panel::AgentPanelLayout,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -716,6 +717,16 @@ impl PermissionSelection {
     }
 }
 
+const MAX_PROMPT_HEIGHT_RATIO: f32 = 0.8;
+
+struct DraggedPromptDivider(gpui::EntityId);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptMode {
+    Fixed,
+    Expanding,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -759,6 +770,12 @@ pub struct ThreadView {
     pub plan_expanded: bool,
     pub queue_expanded: bool,
     pub editor_expanded: bool,
+    panel_layout: AgentPanelLayout,
+    fixed_prompt_max_lines: Option<usize>,
+    expanding_prompt_max_lines: Option<usize>,
+    prompt_at_limit: bool,
+    prompt_area_height: Pixels,
+    prompt_capacity: usize,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
@@ -1067,6 +1084,7 @@ impl ThreadView {
         let mut external_source_prompt_needs_review = false;
 
         let message_editor = cx.new(|cx| {
+            let settings = AgentSettings::get_global(cx);
             let mut editor = MessageEditor::new(
                 workspace.clone(),
                 project.clone(),
@@ -1074,9 +1092,9 @@ impl ThreadView {
                 session_capabilities.clone(),
                 agent_id.clone(),
                 &placeholder,
-                editor::EditorMode::AutoHeight {
-                    min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
-                    max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
+                EditorMode::AutoHeight {
+                    min_lines: settings.message_editor_min_lines,
+                    max_lines: Some(settings.set_message_editor_max_lines()),
                 },
                 window,
                 cx,
@@ -1371,6 +1389,12 @@ impl ThreadView {
             plan_expanded: false,
             queue_expanded: true,
             editor_expanded: false,
+            panel_layout: AgentPanelLayout::Docked,
+            fixed_prompt_max_lines: None,
+            expanding_prompt_max_lines: None,
+            prompt_at_limit: false,
+            prompt_area_height: Pixels::ZERO,
+            prompt_capacity: usize::MAX,
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
@@ -4271,7 +4295,7 @@ impl ThreadView {
         let edits_expanded = self.edits_expanded;
         let queue_expanded = self.queue_expanded;
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.panel_layout.max_content_width(cx);
         // Drop shadows have no opaque surface to blend into on a transparent
         // window, so they render as a dark halo; only apply them when opaque.
         let opaque_window =
@@ -5706,7 +5730,7 @@ impl ThreadView {
                 .subagent_association()
                 .is_none_or(|association| association.can_cancel);
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.panel_layout.max_content_width(cx);
 
         Some(
             h_flex()
@@ -5811,9 +5835,9 @@ impl ThreadView {
             (IconName::Maximize, "Expand Message Editor")
         };
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.panel_layout.max_content_width(cx);
         let has_messages = self.has_visible_conversation(cx);
-        let fills_container = !has_messages || editor_expanded;
+        let fills_container = self.prompt_fills_container(has_messages);
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -5833,25 +5857,53 @@ impl ThreadView {
         });
 
         h_flex()
+            .relative()
             .py_2()
             .bg(editor_bg_color)
             .justify_center()
+            .when(!fills_container || editor_expanded, |this| {
+                this.border_t_1().border_color(cx.theme().colors().border)
+            })
+            .when(fills_container && !editor_expanded, |this| {
+                this.flex_1().size_full()
+            })
             .on_action(cx.listener(Self::handle_message_editor_move_up))
-            .map(|this| {
-                if has_messages {
-                    this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_1()
-                        .border_color(cx.theme().colors().border)
-                        .when(editor_expanded, |this| this.h(vh(0.8, window)))
-                } else {
-                    this.flex_1().size_full()
-                }
+            .when(has_messages, |this| {
+                this.on_action(cx.listener(Self::expand_message_editor))
+            })
+            .when(editor_expanded, |this| this.h(vh(0.8, window)))
+            .when(!fills_container, |this| {
+                this.max_h(relative(MAX_PROMPT_HEIGHT_RATIO))
+                    .on_drag_move(cx.listener(Self::resize_prompt))
+                    .when(self.prompt_at_limit, |this| {
+                        this.child(gpui::deferred(
+                            div()
+                                .id("prompt-divider")
+                                .debug_selector(|| "prompt-divider".into())
+                                .absolute()
+                                .top(px(-3.))
+                                .left_0()
+                                .w_full()
+                                .h(px(6.))
+                                .cursor_row_resize()
+                                .occlude()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_drag(DraggedPromptDivider(cx.entity_id()), |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.new(|_| Empty)
+                                }),
+                        ))
+                    })
             })
             .child(
                 v_flex()
                     .when_some(max_content_width, |this, max_w| this.flex_basis(max_w))
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
+                    .max_h_full()
+                    .min_h_0()
                     .when(fills_container, |this| this.h_full())
                     .px_2()
                     .flex_shrink_1()
@@ -5863,6 +5915,15 @@ impl ThreadView {
                             .relative()
                             .w_full()
                             .min_h_0()
+                            .when(!fills_container, |this| {
+                                this.on_children_prepainted(cx.processor(
+                                    |this, bounds: Vec<gpui::Bounds<Pixels>>, _, _| {
+                                        if let Some(area) = bounds.first() {
+                                            this.prompt_area_height = area.size.height;
+                                        }
+                                    },
+                                ))
+                            })
                             .when(fills_container, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
@@ -7930,7 +7991,7 @@ impl ThreadView {
     }
 
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.panel_layout.max_content_width(cx);
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
                 div()
@@ -9147,30 +9208,129 @@ impl ThreadView {
         open_markdown_in_workspace(thread_title, markdown, workspace, window, cx)
     }
 
+    pub(crate) fn set_panel_layout(&mut self, layout: AgentPanelLayout, cx: &mut Context<Self>) {
+        if self.panel_layout == layout {
+            return;
+        }
+        self.panel_layout = layout;
+        self.prompt_at_limit = false;
+        self.prompt_capacity = usize::MAX;
+        self.list_state
+            .remeasure_items(0..self.list_state.item_count());
+        self.sync_editor_mode(cx);
+        cx.notify();
+    }
+
+    fn prompt_mode(&self) -> PromptMode {
+        match self.panel_layout {
+            AgentPanelLayout::AboveEditor => PromptMode::Expanding,
+            AgentPanelLayout::Docked | AgentPanelLayout::Zoomed => PromptMode::Fixed,
+        }
+    }
+
+    fn prompt_fills_container(&self, has_messages: bool) -> bool {
+        self.editor_expanded || (!has_messages && self.prompt_mode() == PromptMode::Fixed)
+    }
+
+    fn prompt_limits(&self, cx: &App) -> (usize, usize) {
+        let settings = AgentSettings::get_global(cx);
+        let lines = settings.message_editor_min_lines.max(1);
+        match self.prompt_mode() {
+            PromptMode::Fixed => (
+                lines,
+                self.fixed_prompt_max_lines
+                    .unwrap_or_else(|| settings.set_message_editor_max_lines())
+                    .max(lines),
+            ),
+            PromptMode::Expanding => (1, self.expanding_prompt_max_lines.unwrap_or(lines)),
+        }
+    }
+
+    fn prompt_metrics(&self, cx: &App) -> Option<(Pixels, Pixels)> {
+        let editor = self.message_editor.read(cx).editor().read(cx);
+        let height = editor.last_bounds()?.size.height;
+        let lines = editor.visible_line_count()?;
+        (lines > 0.).then(|| (height, height / lines as f32))
+    }
+
+    fn measure_prompt(
+        &mut self,
+        children: Vec<gpui::Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(first), Some(composer)) = (children.first(), children.last()) else {
+            return;
+        };
+        let Some((height, line_height)) = self.prompt_metrics(cx) else {
+            return;
+        };
+        // Reserve the actual toolbar height, which varies as its controls wrap.
+        let panel_height = composer.bottom() - first.top();
+        let controls = composer.size.height - self.prompt_area_height;
+        let available = panel_height * MAX_PROMPT_HEIGHT_RATIO - controls;
+        let capacity = (available / line_height).floor().max(1.) as usize;
+        let (_, max_lines) = self.prompt_limits(cx);
+        let limit = max_lines.min(capacity);
+        let previous_limit = max_lines.min(self.prompt_capacity);
+        self.prompt_capacity = capacity;
+        let at_limit = height >= line_height * limit as f32;
+        if limit != previous_limit || self.prompt_at_limit != at_limit {
+            self.prompt_at_limit = at_limit;
+            cx.defer_in(window, |this, _, cx| {
+                this.sync_editor_mode(cx);
+                cx.notify();
+            });
+        }
+    }
+
+    fn resize_prompt(
+        &mut self,
+        event: &gpui::DragMoveEvent<DraggedPromptDivider>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.drag(cx).0 != cx.entity_id() {
+            return;
+        }
+        let Some((height, line_height)) = self.prompt_metrics(cx) else {
+            return;
+        };
+        let height = height + event.bounds.top() - event.event.position.y;
+        let (min_lines, previous_limit) = self.prompt_limits(cx);
+        let max_lines = ((height / line_height).round() as usize)
+            .clamp(min_lines, self.prompt_capacity.max(min_lines));
+        if max_lines != previous_limit {
+            match self.prompt_mode() {
+                PromptMode::Fixed => self.fixed_prompt_max_lines = Some(max_lines),
+                PromptMode::Expanding => self.expanding_prompt_max_lines = Some(max_lines),
+            }
+            self.sync_editor_mode(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn sync_editor_mode(&mut self, cx: &mut Context<Self>) {
         let has_messages = self.has_visible_conversation(cx);
-        let v2_empty_state = !has_messages;
-
         if !has_messages {
             self.editor_expanded = false;
         }
 
-        let mode = if self.editor_expanded {
+        let mode = if self.prompt_fills_container(has_messages) {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
-                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-            }
-        } else if v2_empty_state {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::Default,
+                sizing_behavior: if self.editor_expanded {
+                    SizingBehavior::ExcludeOverscrollMargin
+                } else {
+                    SizingBehavior::Default
+                },
             }
         } else {
+            let (min_lines, max_lines) = self.prompt_limits(cx);
             EditorMode::AutoHeight {
-                min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
-                max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
+                min_lines: min_lines.min(self.prompt_capacity),
+                max_lines: Some(max_lines.min(self.prompt_capacity)),
             }
         };
         self.message_editor.update(cx, |editor, cx| {
@@ -14552,6 +14712,7 @@ impl Render for ThreadView {
         let list_state = self.list_state.clone();
 
         let conversation = v_flex()
+            .when(has_messages || self.prompt_mode() == PromptMode::Expanding, |this| this.flex_1().size_full())
             .when(self.history_unavailable, |this| {
                 this.child(
                     Callout::new()
@@ -14566,9 +14727,7 @@ impl Render for ThreadView {
             })
             .map(|this| {
                 if has_messages {
-                    this.flex_1()
-                        .size_full()
-                        .child(self.render_entries(cx))
+                    this.child(self.render_entries(cx))
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
@@ -14927,6 +15086,10 @@ impl Render for ThreadView {
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
             .child(self.render_message_editor(window, cx))
+            .when(
+                !self.is_subagent() && !self.prompt_fills_container(has_messages),
+                |this| this.on_children_prepainted(cx.processor(Self::measure_prompt)),
+            )
     }
 }
 

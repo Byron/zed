@@ -1218,9 +1218,8 @@
     "default_width": 640,
     // Default height when the agent panel is docked to the bottom.
     "default_height": 320,
-    // Whether to limit the content width in the agent panel. When enabled,
-    // content will be constrained to `max_content_width` and centered when
-    // the panel is wider, for optimal readability.
+    // Whether to center agent content and limit its width in the side dock and
+    // full screen. Above the editor, content uses the available width.
     "limit_content_width": true,
     // Maximum content width in pixels when limit_content_width is enabled.
     // Content will be centered within the panel.
@@ -1433,7 +1432,8 @@
     //
     // Default: false
     "use_modifier_to_send": false,
-    // Minimum number of lines to display in the agent message editor.
+    // Minimum prompt height in active chats. Above the editor, this sets the initial
+    // line limit for the expanding prompt.
     //
     // Default: 4
     "message_editor_min_lines": 4,

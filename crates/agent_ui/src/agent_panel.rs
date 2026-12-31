@@ -1191,6 +1191,22 @@ impl AgentTerminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentPanelLayout {
+    Docked,
+    Zoomed,
+    AboveEditor,
+}
+
+impl AgentPanelLayout {
+    pub(crate) fn max_content_width(self, cx: &App) -> Option<Pixels> {
+        match self {
+            Self::AboveEditor => None,
+            Self::Docked | Self::Zoomed => AgentSettings::get_global(cx).max_content_width,
+        }
+    }
+}
+
 enum BaseView {
     Uninitialized,
     AgentThread {
@@ -1259,7 +1275,7 @@ pub struct AgentPanel {
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
-    zoomed: bool,
+    layout: AgentPanelLayout,
     pending_serialization: Option<Task<Result<()>>>,
     persist_selected_agent_task: Task<()>,
     new_user_onboarding: Entity<AgentPanelOnboarding>,
@@ -1708,7 +1724,7 @@ impl AgentPanel {
 
             _extension_subscription: extension_subscription,
             _project_subscription,
-            zoomed: false,
+            layout: AgentPanelLayout::Docked,
             pending_serialization: None,
             new_user_onboarding: onboarding,
             thread_store,
@@ -3843,13 +3859,22 @@ impl AgentPanel {
     }
 
     pub fn toggle_zoom(&mut self, _: &ToggleZoom, window: &mut Window, cx: &mut Context<Self>) {
-        if self.zoomed {
-            cx.emit(PanelEvent::ZoomOut);
-        } else {
-            if !self.focus_handle(cx).contains_focused(window, cx) {
-                self.activation_focus_handle(cx).focus(window, cx);
+        match self.layout {
+            AgentPanelLayout::Docked => {
+                if !self.focus_handle(cx).contains_focused(window, cx) {
+                    self.activation_focus_handle(cx).focus(window, cx);
+                }
+                cx.emit(PanelEvent::ZoomIn);
             }
-            cx.emit(PanelEvent::ZoomIn);
+            AgentPanelLayout::Zoomed => {
+                self.layout = AgentPanelLayout::AboveEditor;
+                cx.emit(PanelEvent::ZoomOut);
+                cx.notify();
+            }
+            AgentPanelLayout::AboveEditor => {
+                self.layout = AgentPanelLayout::Docked;
+                cx.notify();
+            }
         }
     }
 
@@ -5240,11 +5265,19 @@ impl Panel for AgentPanel {
     }
 
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
-        self.zoomed
+        self.layout == AgentPanelLayout::Zoomed
+    }
+
+    fn is_above_editor(&self) -> bool {
+        self.layout == AgentPanelLayout::AboveEditor
     }
 
     fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        self.zoomed = zoomed;
+        self.layout = if zoomed {
+            AgentPanelLayout::Zoomed
+        } else {
+            AgentPanelLayout::Docked
+        };
         cx.notify();
     }
 }
@@ -6308,21 +6341,20 @@ impl AgentPanel {
             ToolbarMode::EmptyThread
         };
 
-        let is_full_screen = self.is_zoomed(window, cx);
-        let (icon_name, tooltip_text) = if is_full_screen {
-            (IconName::Minimize, "Disable Full Screen")
-        } else {
-            (IconName::Maximize, "Enable Full Screen")
+        let (icon_name, tooltip_text) = match self.layout {
+            AgentPanelLayout::Docked => (IconName::Maximize, "Enable Full Screen"),
+            AgentPanelLayout::Zoomed => (IconName::Minimize, "Show Above Editor"),
+            AgentPanelLayout::AboveEditor => (IconName::Split, "Return to Side Dock"),
         };
-        let full_screen_button = IconButton::new("toggle-full-screen", icon_name)
+        let layout_button = IconButton::new("toggle-full-screen", icon_name)
             .icon_size(IconSize::Small)
-            .toggle_state(is_full_screen)
+            .toggle_state(self.layout != AgentPanelLayout::Docked)
             .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_zoom(&ToggleZoom, window, cx);
             }));
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.layout.max_content_width(cx);
 
         let base_container = h_flex()
             .size_full()
@@ -6391,7 +6423,7 @@ impl AgentPanel {
                         .gap_1()
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
+                        .child(layout_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -7063,9 +7095,14 @@ impl Render for AgentPanel {
                     parent.child(self.render_no_project_state(cx))
                 }
                 VisibleSurface::Uninitialized => parent,
-                VisibleSurface::AgentThread(conversation_view) => parent
-                    .child(conversation_view.clone())
-                    .child(self.render_drag_target(cx)),
+                VisibleSurface::AgentThread(conversation_view) => {
+                    if let Some(thread) = conversation_view.read(cx).active_thread().cloned() {
+                        thread.update(cx, |thread, cx| thread.set_panel_layout(self.layout, cx));
+                    }
+                    parent
+                        .child(conversation_view.clone())
+                        .child(self.render_drag_target(cx))
+                }
                 VisibleSurface::Terminal(terminal_view) => {
                     let search_bar = self
                         .active_terminal_id()
@@ -7645,6 +7682,66 @@ mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_zoom_cycle(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel_with_sidebar(cx, false).await;
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let editor = |cx: &mut VisualTestContext| cx.debug_bounds("editor-region").expect("editor");
+        let docked = editor(&mut cx);
+
+        cx.dispatch_action(ToggleZoom);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.layout, AgentPanelLayout::Zoomed)
+        });
+
+        cx.dispatch_action(ToggleZoom);
+        let split = editor(&mut cx);
+        assert!(split.size.width > docked.size.width);
+        assert!(split.top() > docked.top());
+        assert_eq!(split.bottom(), docked.bottom());
+        let divider = cx.debug_bounds("above-editor-divider").expect("divider");
+        assert!(divider.top() <= split.top() && divider.bottom() >= split.top());
+
+        let mut position = divider.center();
+        let button = gpui::MouseButton::Left;
+        cx.simulate_mouse_down(position, button, Modifiers::default());
+        position.y += px(10.);
+        cx.simulate_mouse_move(position, button, Modifiers::default());
+        position.y += px(60.);
+        cx.simulate_mouse_move(position, button, Modifiers::default());
+        cx.simulate_mouse_up(position, button, Modifiers::default());
+        let resized = editor(&mut cx);
+        assert!((resized.top() - position.y).abs() <= px(1.));
+        assert_eq!(resized.bottom(), docked.bottom());
+
+        cx.dispatch_action(ToggleZoom);
+        assert_eq!(editor(&mut cx), docked);
+        assert!(cx.debug_bounds("above-editor-divider").is_none());
+
+        cx.dispatch_action(ToggleZoom);
+        cx.dispatch_action(ToggleZoom);
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        let item = workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from("/project/file.txt"),
+                    workspace::OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open editor tab");
+        cx.run_until_parked();
+        assert_eq!(editor(&mut cx), resized);
+        cx.update(|window, cx| {
+            assert!(item.item_focus_handle(cx).contains_focused(window, cx));
+        });
     }
 
     #[gpui::test]
@@ -11960,6 +12057,99 @@ mod tests {
         );
         assert_eq!(thread_tab_slug("Résumé — 日本語"), "résumé 日本語");
         assert_eq!(thread_tab_slug("🦀"), "🦀");
+    }
+
+    #[gpui::test]
+    async fn test_prompt_auto_height_and_resize_per_tab(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let set_lines = |lines: usize, cx: &mut VisualTestContext| {
+            crate::test_support::type_draft_prompt(&panel, &"x\n".repeat(lines - 1), cx);
+        };
+        let prompt_size = |cx: &VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                let thread = panel.active_thread_view(cx).expect("active thread");
+                let prompt = thread.read(cx).message_editor.read(cx);
+                prompt
+                    .editor()
+                    .read(cx)
+                    .last_bounds()
+                    .expect("prompt bounds")
+                    .size
+            })
+        };
+        let drag = |delta: Pixels, cx: &mut VisualTestContext| {
+            let mut position = cx
+                .debug_bounds("prompt-divider")
+                .expect("resize handle")
+                .center();
+            let button = gpui::MouseButton::Left;
+            cx.simulate_mouse_down(position, button, Modifiers::default());
+            position.y -= delta / 2.;
+            cx.simulate_mouse_move(position, button, Modifiers::default());
+            position.y -= delta / 2.;
+            cx.simulate_mouse_move(position, button, Modifiers::default());
+            cx.simulate_mouse_up(position, button, Modifiers::default());
+        };
+        let height = |cx: &VisualTestContext| prompt_size(cx).height;
+        let empty_height = height(&cx);
+        cx.dispatch_action(ToggleZoom);
+        let zoomed_width = prompt_size(&cx).width;
+        cx.dispatch_action(ToggleZoom);
+        let editor_width = cx.debug_bounds("editor-region").expect("editor").size.width;
+        assert!(prompt_size(&cx).width > zoomed_width);
+        assert!(editor_width - prompt_size(&cx).width < px(40.));
+        let line_height = height(&cx);
+        assert!(empty_height > line_height * 8.);
+        assert!(line_height > px(0.));
+        assert!(cx.debug_bounds("prompt-divider").is_none());
+        set_lines(3, &mut cx);
+        assert_eq!(height(&cx), line_height * 3.);
+        assert!(cx.debug_bounds("prompt-divider").is_none());
+        set_lines(4, &mut cx);
+        assert_eq!(height(&cx), line_height * 4.);
+        assert!(cx.debug_bounds("prompt-divider").is_some());
+        set_lines(12, &mut cx);
+        assert_eq!(height(&cx), line_height * 4.);
+        drag(line_height * 3., &mut cx);
+        assert_eq!(height(&cx), line_height * 7.);
+        send_message(&panel, &mut cx);
+        assert_eq!(height(&cx), line_height);
+        assert!(cx.debug_bounds("prompt-divider").is_none());
+        set_lines(12, &mut cx);
+        assert_eq!(height(&cx), line_height * 7.);
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        set_lines(12, &mut cx);
+        assert_eq!(height(&cx), line_height * 4.);
+        cx.dispatch_action(ActivatePreviousItem::default());
+        assert_eq!(height(&cx), line_height * 7.);
+        cx.dispatch_action(ToggleZoom);
+        set_lines(1, &mut cx);
+        assert_eq!(height(&cx), line_height * 4.);
+        assert!(cx.debug_bounds("prompt-divider").is_none());
+        set_lines(7, &mut cx);
+        assert_eq!(height(&cx), line_height * 7.);
+        assert!(cx.debug_bounds("prompt-divider").is_none());
+        set_lines(100, &mut cx);
+        assert_eq!(height(&cx), line_height * 8.);
+        drag(line_height * 2., &mut cx);
+        assert_eq!(height(&cx), line_height * 10.);
+        cx.dispatch_action(ToggleZoom);
+        assert_eq!(height(&cx), line_height * 10.);
+        cx.dispatch_action(ToggleZoom);
+        assert_eq!(height(&cx), line_height * 7.);
+        drag(px(1600.), &mut cx);
+        let maximum = height(&cx);
+        assert!(maximum < px(400.));
+        cx.simulate_resize(size(px(1200.), px(520.)));
+        assert!(height(&cx) < maximum);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        assert_eq!(height(&cx), maximum);
+        drag(-line_height * 2., &mut cx);
+        assert_eq!(height(&cx), maximum - line_height * 2.);
     }
 
     #[gpui::test]

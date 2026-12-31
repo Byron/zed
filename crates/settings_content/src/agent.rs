@@ -269,9 +269,8 @@ pub struct AgentSettingsContent {
     ///
     /// Default: 320
     pub default_height: Option<crate::PixelSetting>,
-    /// Whether to limit the content width in the agent panel. When enabled,
-    /// content will be constrained to `max_content_width` and centered when
-    /// the panel is wider than that value, for optimal readability.
+    /// Whether to center agent content and limit its width in the side dock and
+    /// full screen. Above the editor, content uses the available width.
     ///
     /// Default: true
     pub limit_content_width: Option<bool>,
@@ -381,7 +380,8 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub use_modifier_to_send: Option<bool>,
-    /// Minimum number of lines of height the agent message editor should have.
+    /// Minimum prompt height in active chats. Above the editor, this sets the initial
+    /// line limit for the expanding prompt.
     ///
     /// Default: 4
     pub message_editor_min_lines: Option<usize>,

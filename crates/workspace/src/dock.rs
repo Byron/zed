@@ -1,7 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
-use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
+use crate::{DraggedDock, DraggedPanelDivider, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use client::proto;
@@ -77,6 +77,9 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
     }
+    fn is_above_editor(&self) -> bool {
+        false
+    }
     fn starts_open(&self, _window: &Window, _cx: &App) -> bool {
         false
     }
@@ -108,6 +111,7 @@ pub trait PanelHandle: Send + Sync {
     fn position_is_valid(&self, position: DockPosition, cx: &App) -> bool;
     fn set_position(&self, position: DockPosition, window: &mut Window, cx: &mut App);
     fn is_zoomed(&self, window: &Window, cx: &App) -> bool;
+    fn is_above_editor(&self, cx: &App) -> bool;
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App);
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
@@ -177,6 +181,10 @@ where
 
     fn is_zoomed(&self, window: &Window, cx: &App) -> bool {
         self.read(cx).is_zoomed(window, cx)
+    }
+
+    fn is_above_editor(&self, cx: &App) -> bool {
+        self.read(cx).is_above_editor()
     }
 
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App) {
@@ -951,6 +959,11 @@ impl Dock {
         Some(&entry.panel)
     }
 
+    pub(crate) fn is_above_editor(&self, cx: &App) -> bool {
+        self.visible_panel()
+            .is_some_and(|panel| panel.is_above_editor(cx))
+    }
+
     pub fn active_panel(&self) -> Option<&Arc<dyn PanelHandle>> {
         let panel_entry = self.active_panel_entry()?;
         Some(&panel_entry.panel)
@@ -1014,7 +1027,7 @@ impl Dock {
     }
 
     pub fn stored_active_panel_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
-        if self.is_open {
+        if self.is_open && !self.is_above_editor(cx) {
             self.active_panel_entry().map(|entry| {
                 entry
                     .size_state
@@ -1264,6 +1277,7 @@ impl Render for Dock {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let above_editor = entry.panel.is_above_editor(cx);
             let panel_is_focused = entry
                 .panel
                 .panel_focus_handle(cx)
@@ -1271,16 +1285,34 @@ impl Render for Dock {
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
-                    .on_drag(DraggedDock(position), |dock, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.new(|_| dock.clone())
-                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                         }),
                     )
+                    .occlude();
+                if above_editor {
+                    return deferred(
+                        handle
+                            .debug_selector(|| "above-editor-divider".into())
+                            .absolute()
+                            .bottom(-RESIZE_HANDLE_SIZE / 2.)
+                            .left(px(0.))
+                            .w_full()
+                            .h(RESIZE_HANDLE_SIZE)
+                            .cursor_row_resize()
+                            .on_drag(DraggedPanelDivider, |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.new(|_| gpui::Empty)
+                            }),
+                    );
+                }
+                let handle = handle
+                    .on_drag(DraggedDock(position), |dock, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| dock.clone())
+                    })
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|dock, e: &MouseUpEvent, window, cx| {
@@ -1294,8 +1326,7 @@ impl Render for Dock {
                                 cx.stop_propagation();
                             }
                         }),
-                    )
-                    .occlude();
+                    );
                 match self.position() {
                     DockPosition::Left => deferred(
                         handle
@@ -1344,6 +1375,7 @@ impl Render for Dock {
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
                 .map(|this| match self.position() {
+                    _ if above_editor => this.border_b_1(),
                     DockPosition::Left => this.border_r_1(),
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),

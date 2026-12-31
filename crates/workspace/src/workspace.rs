@@ -1701,6 +1701,7 @@ pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
     zoomed: Option<AnyWeakView>,
+    above_editor_height_ratio: f32,
     previous_dock_drag_coordinates: Option<Point<Pixels>>,
     zoomed_position: Option<DockPosition>,
     maximized_pane: Option<WeakEntity<Pane>>,
@@ -2227,6 +2228,7 @@ impl Workspace {
             zoomed: None,
             zoomed_position: None,
             maximized_pane: None,
+            above_editor_height_ratio: 0.5,
             previous_dock_drag_coordinates: None,
             center,
             panes: vec![center_pane.clone()],
@@ -2843,6 +2845,9 @@ impl Workspace {
     }
 
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
+        if dock.is_above_editor(cx) {
+            return None;
+        }
         let panel = dock.active_panel()?;
         let size_state = dock
             .stored_panel_size_state(panel.as_ref())
@@ -2928,6 +2933,9 @@ impl Workspace {
 
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
         let panel = opposite_dock.visible_panel()?;
+        if panel.is_above_editor(cx) {
+            return None;
+        }
         let mut size_state = opposite_dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -9179,7 +9187,6 @@ impl Workspace {
     fn render_dock(
         &self,
         position: DockPosition,
-        dock: &Entity<Dock>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
@@ -9187,6 +9194,7 @@ impl Workspace {
             return None;
         }
 
+        let dock = self.dock_at_position(position);
         let leader_border = dock.read(cx).active_panel().and_then(|panel| {
             let pane = panel.pane(cx)?;
             let follower_states = &self.follower_states;
@@ -9200,7 +9208,9 @@ impl Workspace {
         // focusing it announces the region instead of falling back to the whole
         // window. We only make it focusable in that case so it never adds a
         // hitbox or intercepts mouse focus for other users.
+        let above_editor = dock.read(cx).is_above_editor(cx);
         let (dock_element_id, dock_label) = match position {
+            _ if above_editor => ("above-editor-dock", "Top dock"),
             DockPosition::Left => ("left-dock", "Left dock"),
             DockPosition::Right => ("right-dock", "Right dock"),
             DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
@@ -9226,6 +9236,13 @@ impl Workspace {
         // Apply sizing only when the dock is open. When closed the dock is still
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
+        if above_editor {
+            return Some(
+                container
+                    .w_full()
+                    .h(relative(self.above_editor_height_ratio)),
+            );
+        }
         let dock = dock.read(cx);
         if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
@@ -9421,6 +9438,7 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
+            .debug_selector(|| "editor-region".into())
             .role(gpui::Role::Main)
             .aria_label("Editor")
             .when(window.is_a11y_active(), |this| {
@@ -10364,6 +10382,9 @@ impl Focusable for Workspace {
 }
 
 #[derive(Clone)]
+struct DraggedPanelDivider;
+
+#[derive(Clone)]
 struct DraggedDock(DockPosition);
 
 impl Render for DraggedDock {
@@ -10428,6 +10449,45 @@ impl Render for Workspace {
             app_state: &self.app_state,
             project: &self.project,
             workspace: &self.weak_self,
+        };
+
+        let mut left_dock = self.render_dock(DockPosition::Left, window, cx);
+        let mut right_dock = self.render_dock(DockPosition::Right, window, cx);
+        let bottom_dock = self.render_dock(DockPosition::Bottom, window, cx);
+        let above_editor = if self.left_dock.read(cx).is_above_editor(cx) {
+            left_dock.take()
+        } else if self.right_dock.read(cx).is_above_editor(cx) {
+            right_dock.take()
+        } else {
+            None
+        };
+        let center = h_flex()
+            .flex_1()
+            .when_some(centered_paddings.0, |this, padding| {
+                this.child(padding.border_r_1())
+            })
+            .child(self.render_center(&pane_render_context, window, cx))
+            .when_some(centered_paddings.1, |this, padding| {
+                this.child(padding.border_l_1())
+            });
+        let center = if let Some(panel) = above_editor {
+            v_flex()
+                .flex_1()
+                .overflow_hidden()
+                .child(panel)
+                .child(center.min_h_0().overflow_hidden())
+                .on_drag_move(cx.listener(
+                    |workspace, event: &DragMoveEvent<DraggedPanelDivider>, _, cx| {
+                        let height = event.bounds.size.height;
+                        if height > Pixels::ZERO {
+                            let ratio = (event.event.position.y - event.bounds.top()) / height;
+                            workspace.above_editor_height_ratio = ratio.clamp(0.1, 0.9);
+                            cx.notify();
+                        }
+                    },
+                ))
+        } else {
+            center
         };
 
         div()
@@ -10595,53 +10655,18 @@ impl Render for Workspace {
                                                 .flex_row()
                                                 .flex_1()
                                                 .overflow_hidden()
-                                                .children(self.render_dock(
-                                                    DockPosition::Left,
-                                                    &self.left_dock,
-                                                    window,
-                                                    cx,
-                                                ))
+                                                .children(left_dock)
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .flex_col()
                                                         .flex_1()
                                                         .overflow_hidden()
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .when_some(
-                                                                    centered_paddings.0,
-                                                                    |this, p| {
-                                                                        this.child(p.border_r_1())
-                                                                    },
-                                                                )
-                                                                .child(self.render_center(
-                                                                    &pane_render_context,
-                                                                    window,
-                                                                    cx,
-                                                                ))
-                                                                .when_some(
-                                                                    centered_paddings.1,
-                                                                    |this, p| {
-                                                                        this.child(p.border_l_1())
-                                                                    },
-                                                                ),
-                                                        ),
+                                                        .child(center),
                                                 )
-                                                .children(self.render_dock(
-                                                    DockPosition::Right,
-                                                    &self.right_dock,
-                                                    window,
-                                                    cx,
-                                                )),
+                                                .children(right_dock),
                                         )
-                                        .child(div().w_full().children(self.render_dock(
-                                            DockPosition::Bottom,
-                                            &self.bottom_dock,
-                                            window,
-                                            cx,
-                                        ))),
+                                        .child(div().w_full().children(bottom_dock)),
 
                                     BottomDockLayout::LeftAligned => div()
                                         .flex()
@@ -10658,69 +10683,21 @@ impl Render for Workspace {
                                                         .flex()
                                                         .flex_row()
                                                         .flex_1()
-                                                        .children(self.render_dock(
-                                                            DockPosition::Left,
-                                                            &self.left_dock,
-                                                            window,
-                                                            cx,
-                                                        ))
+                                                        .children(left_dock)
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .flex_1()
                                                                 .overflow_hidden()
-                                                                .child(
-                                                                    h_flex()
-                                                                        .flex_1()
-                                                                        .when_some(
-                                                                            centered_paddings.0,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_r_1(),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                        .child(self.render_center(
-                                                                            &pane_render_context,
-                                                                            window,
-                                                                            cx,
-                                                                        ))
-                                                                        .when_some(
-                                                                            centered_paddings.1,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_l_1(),
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                ),
+                                                                .child(center),
                                                         ),
                                                 )
-                                                .child(div().w_full().children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                ))),
+                                                .child(div().w_full().children(bottom_dock)),
                                         )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            &self.right_dock,
-                                            window,
-                                            cx,
-                                        )),
-                                    BottomDockLayout::RightAligned => div()
-                                        .flex()
-                                        .flex_row()
-                                        .h_full()
-                                        .children(self.render_dock(
-                                            DockPosition::Left,
-                                            &self.left_dock,
-                                            window,
-                                            cx,
-                                        ))
-                                        .child(
+                                        .children(right_dock),
+                                    BottomDockLayout::RightAligned => {
+                                        div().flex().flex_row().h_full().children(left_dock).child(
                                             div()
                                                 .flex()
                                                 .flex_col()
@@ -10737,92 +10714,28 @@ impl Render for Workspace {
                                                                 .flex_col()
                                                                 .flex_1()
                                                                 .overflow_hidden()
-                                                                .child(
-                                                                    h_flex()
-                                                                        .flex_1()
-                                                                        .when_some(
-                                                                            centered_paddings.0,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_r_1(),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                        .child(self.render_center(
-                                                                            &pane_render_context,
-                                                                            window,
-                                                                            cx,
-                                                                        ))
-                                                                        .when_some(
-                                                                            centered_paddings.1,
-                                                                            |this, p| {
-                                                                                this.child(
-                                                                                    p.border_l_1(),
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                ),
+                                                                .child(center),
                                                         )
-                                                        .children(self.render_dock(
-                                                            DockPosition::Right,
-                                                            &self.right_dock,
-                                                            window,
-                                                            cx,
-                                                        )),
+                                                        .children(right_dock),
                                                 )
-                                                .child(div().w_full().children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                ))),
-                                        ),
+                                                .child(div().w_full().children(bottom_dock)),
+                                        )
+                                    }
                                     BottomDockLayout::Contained => div()
                                         .flex()
                                         .flex_row()
                                         .h_full()
-                                        .children(self.render_dock(
-                                            DockPosition::Left,
-                                            &self.left_dock,
-                                            window,
-                                            cx,
-                                        ))
+                                        .children(left_dock)
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_col()
                                                 .flex_1()
                                                 .overflow_hidden()
-                                                .child(
-                                                    h_flex()
-                                                        .flex_1()
-                                                        .when_some(
-                                                            centered_paddings.0,
-                                                            |this, p| this.child(p.border_r_1()),
-                                                        )
-                                                        .child(self.render_center(
-                                                            &pane_render_context,
-                                                            window,
-                                                            cx,
-                                                        ))
-                                                        .when_some(
-                                                            centered_paddings.1,
-                                                            |this, p| this.child(p.border_l_1()),
-                                                        ),
-                                                )
-                                                .children(self.render_dock(
-                                                    DockPosition::Bottom,
-                                                    &self.bottom_dock,
-                                                    window,
-                                                    cx,
-                                                )),
+                                                .child(center)
+                                                .children(bottom_dock),
                                         )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            &self.right_dock,
-                                            window,
-                                            cx,
-                                        )),
+                                        .children(right_dock),
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
